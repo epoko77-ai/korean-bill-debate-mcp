@@ -2,12 +2,41 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
 
 FallbackExtractor = Callable[[Path], str]
+
+_TITLE_LINE = re.compile(r"(?m)^제\s*\d+\s*회\s*국\s*회\s*$")
+_SPEAKER_LINE = re.compile(r"(?m)^[ \t]*[○◯●]")
+
+
+def extract_minutes_text(
+    pdf_path: Path,
+    text_path: Path,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    fallback_extractor: FallbackExtractor | None = None,
+    timeout: float | None = None,
+) -> None:
+    """Extract minutes with PDFium, the same way on every host.
+
+    Column-preserving extraction shuffles letters in some minutes and drops the space
+    after a speaker label, which corrupts quotations and merges speakers.
+    """
+    try:
+        _extract_in_worker("--pdfium-worker", pdf_path, text_path, timeout=timeout)
+    except _WorkerFailed:
+        extract_pdf_text(
+            pdf_path,
+            text_path,
+            runner=runner,
+            fallback_extractor=fallback_extractor,
+            timeout=timeout,
+        )
 
 
 def extract_pdf_text(
@@ -40,7 +69,7 @@ def extract_pdf_text(
         raise RuntimeError("pdftotext exceeded the document extraction deadline") from exc
 
     if fallback_extractor is None and timeout is not None:
-        _extract_with_pypdf_subprocess(pdf_path, text_path, timeout=timeout)
+        _extract_in_worker("--pypdf-worker", pdf_path, text_path, timeout=timeout)
         return
     extractor = fallback_extractor or _extract_with_pypdf
     try:
@@ -52,13 +81,18 @@ def extract_pdf_text(
     text_path.write_text(extracted, encoding="utf-8")
 
 
-def _extract_with_pypdf_subprocess(
+class _WorkerFailed(RuntimeError):
+    """The worker finished without usable text, so another extractor may be tried."""
+
+
+def _extract_in_worker(
+    mode: str,
     pdf_path: Path,
     text_path: Path,
     *,
-    timeout: float,
+    timeout: float | None,
 ) -> None:
-    """Run the pure-Python fallback in a killable process with a hard timeout."""
+    """Run an extractor in a killable process with a hard timeout."""
 
     try:
         completed = subprocess.run(
@@ -66,7 +100,7 @@ def _extract_with_pypdf_subprocess(
                 sys.executable,
                 "-m",
                 "kasm.adapters.korea.pdf_text",
-                "--pypdf-worker",
+                mode,
                 str(pdf_path),
                 str(text_path),
             ],
@@ -81,12 +115,36 @@ def _extract_with_pypdf_subprocess(
     if completed.returncode != 0:
         text_path.unlink(missing_ok=True)
         detail = " ".join(completed.stderr.split())[:300]
-        raise RuntimeError(
-            "Python PDF extraction failed" + (f": {detail}" if detail else "")
-        )
+        raise _WorkerFailed("Python PDF extraction failed" + (f": {detail}" if detail else ""))
     if not text_path.exists() or not text_path.read_text(encoding="utf-8").strip():
         text_path.unlink(missing_ok=True)
-        raise RuntimeError("Python PDF extraction returned no text")
+        raise _WorkerFailed("Python PDF extraction returned no text")
+
+
+def _extract_with_pdfium(pdf_path: Path) -> str:
+    import pypdfium2
+
+    document = pypdfium2.PdfDocument(pdf_path)
+    try:
+        # PDFium reports a hyphen at a line break as U+FFFE.
+        pages = [
+            page.get_textpage().get_text_range().replace("\r\n", "\n").replace("\ufffe", "-")
+            for page in document
+        ]
+    finally:
+        document.close()
+    if pages:
+        pages[0] = _title_block_first(pages[0])
+    return "\n\f\n".join(page for page in pages if page.strip())
+
+
+def _title_block_first(page: str) -> str:
+    """Put the title and agenda before the speeches when the PDF stores them after."""
+    speaker = _SPEAKER_LINE.search(page)
+    title = _TITLE_LINE.search(page)
+    if speaker is None or title is None or title.start() < speaker.start():
+        return page
+    return page[title.start() :].rstrip("\n") + "\n" + page[: title.start()]
 
 
 def _extract_with_pypdf(pdf_path: Path) -> str:
@@ -105,12 +163,13 @@ def _extract_with_pypdf(pdf_path: Path) -> str:
 
 
 def _worker_main(arguments: list[str]) -> int:
-    if len(arguments) != 3 or arguments[0] != "--pypdf-worker":
+    extractors = {"--pdfium-worker": _extract_with_pdfium, "--pypdf-worker": _extract_with_pypdf}
+    if len(arguments) != 3 or arguments[0] not in extractors:
         return 2
     pdf_path = Path(arguments[1])
     text_path = Path(arguments[2])
     try:
-        extracted = _extract_with_pypdf(pdf_path)
+        extracted = extractors[arguments[0]](pdf_path)
         if not extracted.strip():
             return 1
         text_path.write_text(extracted, encoding="utf-8")

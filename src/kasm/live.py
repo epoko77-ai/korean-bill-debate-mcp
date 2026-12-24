@@ -33,6 +33,7 @@ from kasm.app import (
 )
 from kasm.core.models import BillDocument
 from kasm.core.quality import issue_quality
+from kasm.core.relations import ANSWERING_ROLES
 from kasm.mcp.tools import ServiceContext, extract_bill_numbers
 from kasm.research.assembly_terms import (
     assembly_term as official_assembly_term,
@@ -1149,6 +1150,7 @@ class LiveAssemblyServices:
                     "selected_for_synthesis": True,
                     "process_result": bill.get("process_result"),
                     "status": bill.get("status"),
+                    **({"progress": bill["progress"]} if bill.get("progress") else {}),
                     "review_report_count": len(documents),
                     "document_coverage": bill.get("document_coverage"),
                     "selection_relevance": bill.get("selection_relevance"),
@@ -2649,7 +2651,7 @@ def _measure_discussion_segment_rows(
                 next_role = str(ordered[last + 1].get("speaker_role") or "")
                 if any(
                     role in next_role
-                    for role in ("장관", "차관", "정부위원", "처장", "청장", "국장")
+                    for role in ANSWERING_ROLES
                 ):
                     end += 1
             for position in range(first, end + 1):
@@ -3169,7 +3171,7 @@ def _bill_inventory_entry(row: dict[str, Any]) -> dict[str, Any]:
         "name": _value(row, "BILL_NAME", "BILL_NM"),
         "committee": _value(row, "COMMITTEE", "COMMITTEE_NM"),
         "proposed_at": _value(row, "PROPOSE_DT"),
-        "process_result": _value(row, "PROC_RESULT", "LAW_PROC_RESULT_CD"),
+        "process_result": _value(row, "PROC_RESULT", "PROC_RESULT_CD"),
         "official_url": official_url,
         "verification_state": "official_api_matched",
     }

@@ -61,12 +61,17 @@ def bill_from_open_assembly_row(
         committee=_first(row, "COMMITTEE", "COMMITTEE_NM"),
         proposed_at=_date(_first(row, "PROPOSE_DT")),
         # Committee and judiciary results (CMT_*, LAW_*) are steps on the way. Reading
-        # them as the outcome reported bills as processed that still await the plenary.
+        # them as the outcome reported bills as processed that still await the plenary,
+        # so they are kept in fields of their own.
         process_result=_first(row, "PROC_RESULT", "PROC_RESULT_CD"),
         processed_at=_date(_first(row, "PROC_DT")),
         official_url=official_url,
         source_hash=source_hash,
         retrieved_at=retrieved_at or datetime.now(UTC),
+        committee_result=_first(row, "CMT_PROC_RESULT_CD"),
+        committee_processed_at=_date(_first(row, "CMT_PROC_DT")),
+        judiciary_result=_first(row, "LAW_PROC_RESULT_CD"),
+        judiciary_processed_at=_date(_first(row, "LAW_PROC_DT")),
     )
 
 

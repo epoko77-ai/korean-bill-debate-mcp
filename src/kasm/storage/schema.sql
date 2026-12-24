@@ -86,7 +86,11 @@ CREATE TABLE IF NOT EXISTS bills (
     processed_at TEXT,
     official_url TEXT NOT NULL,
     source_hash TEXT NOT NULL,
-    retrieved_at TEXT NOT NULL
+    retrieved_at TEXT NOT NULL,
+    committee_result TEXT,
+    committee_processed_at TEXT,
+    judiciary_result TEXT,
+    judiciary_processed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_bills_filters
     ON bills (assembly_term, committee, process_result, proposed_at);

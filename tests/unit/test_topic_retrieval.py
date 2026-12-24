@@ -30,6 +30,7 @@ from kasm.live import (
     LiveAssemblyServices,
     _agenda_focus,
     _agenda_terms,
+    _bill_inventory_entry,
     _bill_queries,
     _lead_subject_missing,
     _research_pagination,
@@ -594,5 +595,85 @@ def test_a_committee_result_does_not_make_a_pending_bill_processed() -> None:
     )
 
     assert (pending.process_result, pending.processed_at) == (None, None)
+    assert pending.status == "계류"
+    assert (pending.committee_result, pending.judiciary_result) == ("대안반영폐기", "수정가결")
+    assert pending.progress == (
+        "상임위 대안반영폐기(2025-09-24) → 법사위 수정가결(2025-10-01) → 본회의 결과 없음"
+    )
+    assert final.progress is None
+    assert _bill_inventory_entry(row)["process_result"] is None
     assert final.process_result == "원안가결"
     assert str(final.processed_at) == "2025-10-26"
+
+
+def _pending_in_committee_row() -> dict[str, str]:
+    return {
+        "BILL_ID": "PRC_2",
+        "BILL_NO": "2212802",
+        "BILL_NAME": "스토킹방지법 일부개정법률안",
+        "AGE": "22",
+        "PROPOSE_DT": "2025-09-08",
+        "CMT_PROC_DT": "2025-09-24",
+        "CMT_PROC_RESULT_CD": "대안반영폐기",
+    }
+
+
+def test_an_answer_shows_how_far_a_pending_bill_has_come() -> None:
+    database = Database()
+    database.initialize()
+    services = LocalServices(database)
+    services.bills.save(bill_from_open_assembly_row(_pending_in_committee_row(), source_hash="h"))
+
+    bill = services.search_bills("2212802", limit=1)[0]
+    timeline = services._issue_timeline([bill], [])
+    brief = build_answer_brief({"bills": [bill]})
+
+    assert (bill["status"], bill["is_pending"]) == ("계류", True)
+    assert bill["progress"] == "상임위 대안반영폐기(2025-09-24) → 본회의 결과 없음"
+    assert [(event["date"], event["detail"]) for event in timeline][-1] == (
+        "2025-09-24",
+        "상임위 대안반영폐기",
+    )
+    assert brief["measure"]["bills"][0]["progress"] == bill["progress"]
+
+
+def test_a_database_from_an_earlier_release_gains_the_new_columns(tmp_path) -> None:
+    path = tmp_path / "old.sqlite3"
+    old = Database(path)
+    old.initialize()
+    for column in (
+        "committee_result",
+        "committee_processed_at",
+        "judiciary_result",
+        "judiciary_processed_at",
+    ):
+        old.connection.execute(f"ALTER TABLE bills DROP COLUMN {column}")
+    old.connection.execute(
+        """INSERT INTO bills (id, bill_no, name, assembly_term, official_url, source_hash,
+                              retrieved_at)
+           VALUES ('kna:bill:1', '2200001', '기존 법안', 22, 'https://example.invalid', 'h',
+                   '2026-01-01T00:00:00+00:00')"""
+    )
+    old.connection.commit()
+    old.close()
+
+    database = Database(path)
+    database.initialize()
+    services = LocalServices(database)
+    services.bills.save(bill_from_open_assembly_row(_pending_in_committee_row(), source_hash="h"))
+
+    assert services.bills.get("kna:bill:1").name == "기존 법안"
+    assert services.bills.get("kna:bill:2212802").committee_result == "대안반영폐기"
+
+
+def test_long_supporting_text_does_not_stop_the_ranking() -> None:
+    criteria = RelevanceCriteria(query="비대면진료", issue_terms=("비대면진료",))
+    body = "의료 현장의 의견을 들었습니다.\n" * 9_000 + "비대면진료 중개 플랫폼을 다룹니다."
+
+    result = evaluate_candidate(
+        {"bill_no": "2200001", "name": "약사법 일부개정법률안", "description": body}, criteria
+    )
+
+    assert len(body) > 100_000
+    assert result.relevant
+

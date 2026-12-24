@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from typing import Any, ClassVar, TypeVar, cast
@@ -135,8 +136,17 @@ class Bill(Serializable):
     official_url: str
     source_hash: str
     retrieved_at: datetime
+    committee_result: str | None = None
+    committee_processed_at: date | None = None
+    judiciary_result: str | None = None
+    judiciary_processed_at: date | None = None
 
-    _date_fields = {"proposed_at", "processed_at"}
+    _date_fields = {
+        "proposed_at",
+        "processed_at",
+        "committee_processed_at",
+        "judiciary_processed_at",
+    }
     _datetime_fields = {"retrieved_at"}
 
     def __post_init__(self) -> None:
@@ -148,6 +158,26 @@ class Bill(Serializable):
     @property
     def status(self) -> str:
         return self.process_result.strip() if self.process_result else "계류"
+
+    @property
+    def progress(self) -> str | None:
+        return pending_bill_progress(self.to_dict())
+
+
+def pending_bill_progress(bill: Mapping[str, Any]) -> str | None:
+    """Say how far a pending bill has come, without calling a committee result final."""
+
+    if bill.get("process_result"):
+        return None
+    steps = [
+        f"{stage} {result}" + (f"({decided_at})" if decided_at else "")
+        for stage, result, decided_at in (
+            ("상임위", bill.get("committee_result"), bill.get("committee_processed_at")),
+            ("법사위", bill.get("judiciary_result"), bill.get("judiciary_processed_at")),
+        )
+        if result
+    ]
+    return " → ".join((*steps, "본회의 결과 없음")) if steps else None
 
 
 @dataclass(frozen=True, slots=True)

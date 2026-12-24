@@ -5,18 +5,23 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from time import time
+from time import sleep, time
 from typing import Any
 
 from kasm import __version__
 
 OPEN_ASSEMBLY_BASE_URL = "https://open.assembly.go.kr/portal/openapi"
 _USER_AGENT = f"Mozilla/5.0 (compatible; KASM/{__version__})"
+# The portal sometimes drops a new connection. One answer needs a dozen calls, so
+# without another try a single drop would fail the whole answer.
+_CONNECTION_ATTEMPTS = 3
+_RETRY_DELAY_SECONDS = 0.5
 
 
 class AssemblyApiError(RuntimeError):
@@ -143,8 +148,7 @@ class AssemblyOpenApiClient:
                 },
             )
             try:
-                with self._opener(request, timeout=self.timeout) as response:
-                    raw = response.read()
+                raw = self._read(request)
             except OSError as exc:
                 safe_error = str(exc).replace(api_key, "***")
                 raise AssemblyApiError(f"Open Assembly request failed: {safe_error}") from exc
@@ -152,6 +156,24 @@ class AssemblyOpenApiClient:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 cache_path.write_bytes(raw)
         return self._decode(dataset, page, page_size, url, raw)
+
+    def _read(self, request: urllib.request.Request) -> bytes:
+        # A dropped connection never answers, so waiting the full timeout on the first
+        # tries only delays the retry that succeeds.
+        for attempt in range(1, _CONNECTION_ATTEMPTS + 1):
+            last = attempt == _CONNECTION_ATTEMPTS
+            timeout = self.timeout if last else min(self.timeout, 5.0 * attempt)
+            try:
+                with self._opener(request, timeout=timeout) as response:
+                    return bytes(response.read())
+            except urllib.error.HTTPError as exc:
+                if last or exc.code < 500:
+                    raise
+            except OSError:
+                if last:
+                    raise
+            sleep(_RETRY_DELAY_SECONDS)
+        raise AssertionError("unreachable")
 
     def iter_pages(
         self,

@@ -1,6 +1,8 @@
 import hashlib
 import json
+import urllib.error
 import urllib.parse
+from email.message import Message
 
 import pytest
 
@@ -299,3 +301,33 @@ def test_parameters_cannot_override_pagination_or_credentials() -> None:
         client.fetch_page("allbill", parameters={"pIndex": 7})
     with pytest.raises(ValueError, match="must not override"):
         client.fetch_page("allbill", parameters={"key": "not-the-real-key"})
+
+
+def test_a_dropped_connection_is_tried_again(monkeypatch) -> None:
+    monkeypatch.setattr("kasm.adapters.korea.client.sleep", lambda _seconds: None)
+    timeouts: list[float] = []
+
+    def opener(_request, *, timeout):
+        timeouts.append(timeout)
+        if len(timeouts) < 3:
+            raise urllib.error.URLError(TimeoutError("timed out"))
+        return Response(api_payload("dataset", 1, [{"BILL_NO": "2200001"}]))
+
+    page = AssemblyOpenApiClient("key", timeout=15, opener=opener).fetch_page("dataset")
+
+    assert page.total_count == 1
+    assert timeouts == [5.0, 10.0, 15]
+
+
+def test_a_refused_request_is_not_repeated(monkeypatch) -> None:
+    monkeypatch.setattr("kasm.adapters.korea.client.sleep", lambda _seconds: None)
+    calls: list[int] = []
+
+    def opener(request, **_kwargs):
+        calls.append(1)
+        raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", Message(), None)
+
+    with pytest.raises(AssemblyApiError, match="403"):
+        AssemblyOpenApiClient("key", opener=opener).fetch_page("dataset")
+    assert len(calls) == 1
+

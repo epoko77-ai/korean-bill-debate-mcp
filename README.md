@@ -280,7 +280,7 @@ Claude.ai와 ChatGPT에는 호환용 개인 링크를 넣지 않습니다.
 
 1. [열린국회 API 키](https://open.assembly.go.kr/portal/openapi/openApiNaListPage.do)를 발급받고
    `uv`를 설치합니다: macOS `brew install uv`. Poppler(`brew install poppler`)를 함께
-   설치하면 PDF 처리가 더 빠르며, 없어도 내장 Python 추출기로 동작합니다.
+   설치하면 전문위원 검토보고서를 더 빨리 읽으며, 없어도 내장 추출기로 동작합니다.
 2. 릴리스를 설치합니다.
 
 ```bash

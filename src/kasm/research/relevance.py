@@ -224,6 +224,7 @@ _TITLE_FIELDS: Final = (
     "BILL_NAME",
     "BILL_NM",
 )
+_NORMALIZATION_CHARS: Final = 50_000
 _BODY_FIELDS: Final = (
     "summary",
     "description",
@@ -1048,7 +1049,21 @@ def _normalize_term(value: str) -> str:
 
 
 def _normalize_text(value: str) -> str:
-    return LEGAL_TERMINOLOGY.normalize_equivalents(value)
+    # The registry bounds one input. A bill's review reports and linked speeches can be
+    # longer together, so they are normalized line group by line group.
+    if len(value) <= _NORMALIZATION_CHARS:
+        return LEGAL_TERMINOLOGY.normalize_equivalents(value)
+    groups: list[str] = []
+    size = _NORMALIZATION_CHARS
+    for line in value.splitlines(keepends=True):
+        for start in range(0, len(line), _NORMALIZATION_CHARS):
+            piece = line[start : start + _NORMALIZATION_CHARS]
+            if size + len(piece) > _NORMALIZATION_CHARS:
+                groups.append("")
+                size = 0
+            groups[-1] += piece
+            size += len(piece)
+    return " ".join(LEGAL_TERMINOLOGY.normalize_equivalents(group) for group in groups)
 
 
 def _match_key(value: str) -> str:

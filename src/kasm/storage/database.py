@@ -6,6 +6,14 @@ import sqlite3
 from contextlib import suppress
 from pathlib import Path
 
+# Columns added to ``bills`` after its first release; older local files lack them.
+_ADDED_BILL_COLUMNS = (
+    "committee_result",
+    "committee_processed_at",
+    "judiciary_result",
+    "judiciary_processed_at",
+)
+
 
 class Database:
     def __init__(self, path: str | Path = ":memory:") -> None:
@@ -24,6 +32,10 @@ class Database:
     def initialize(self) -> None:
         schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
         self.connection.executescript(schema)
+        existing = {row["name"] for row in self.connection.execute("PRAGMA table_info(bills)")}
+        for column in _ADDED_BILL_COLUMNS:
+            if column not in existing:
+                self.connection.execute(f"ALTER TABLE bills ADD COLUMN {column} TEXT")
         self.connection.commit()
 
     initialize_schema = initialize
