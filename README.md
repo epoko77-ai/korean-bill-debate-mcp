@@ -327,7 +327,7 @@ kbd setup --client gemini
 | 호환 | `search_bills` | 법안 검색 후 전문위원 검토보고서와 공식 원문 연결 |
 | 호환 | `get_bill_status` | 공식 처리상태와 연결된 검토보고서 확인 |
 | 호환 | `search_speeches` | 관련 회의를 탐색하고 필요한 회의록의 발언 검색 |
-| 호환 | `get_speech` | 캐시에 저장된 발언 전문과 공식 출처 확인 |
+| 호환 | `get_speech` | 발언 전문과 공식 출처 확인. 캐시에 없으면 공식 회의록을 다시 읽음 |
 | 호환 | `get_speech_context` | 발언 전후 질의·답변·후속질의 복원 |
 | 호환 | `list_committees` | 공식 회의 메타데이터에서 위원회 확인 |
 | 호환 | `list_meetings` | 날짜·위원회·회의 종류로 공식 회의 탐색 |
@@ -378,6 +378,17 @@ fixture 테스트는 API 키 없이 실행됩니다. 실제 API smoke test는 �
 `explore_issue` 한 번으로 처리합니다. 클라이언트가 실수로 `start_research`를 호출해도 서버가
 bounded 경로로 되돌립니다. `start_research`가 durable 작업을 만드는 경우는 질문에
 전건·전수·빠짐없이·역대 또는 복수 국회 대수 범위가 명시된 때뿐입니다.
+
+`explore_issue`의 응답 길이는 `detail`로 고릅니다.
+
+| `detail` | 내용 | 길이 |
+|---|---|---|
+| `standard` (기본) | 법안, 회의별 핵심 발언 최대 12건, 확인 범위, 한계, 더 볼 수 있는 발언 목록 | 약 2천~1만 자 |
+| `full` | 관련 발언 최대 48건 | 약 1만 5천~2만 자 |
+| `audit` | 근거 장부와 중복 배열까지 담은 원자료. 검증·재현용 | 5만~9만 자 |
+
+`standard`에서 빠진 발언은 `more`에 건수와 목록으로 나오고 `get_speech(speech_id)`로 전문을
+엽니다. 웹 워크스페이스와 `kbd research`는 이전과 같은 `audit` 형태를 씁니다.
 
 `v1.1.3`에는 내용 주소화된 corpus revision을 연결하는 선택 경로가 들어 있지만, **전체 공식
 자료 corpus를 공개 운영 환경에 구축·배포하고 전수 검증하는 작업은 아직 끝나지 않았습니다.**

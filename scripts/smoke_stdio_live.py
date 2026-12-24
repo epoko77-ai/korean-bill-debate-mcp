@@ -48,6 +48,7 @@ async def exercise() -> None:
                 {
                     "query": "2026년 7월 검찰 보완수사권 폐지 관련 법안과 의원 의견",
                     "limit": 5,
+                    "detail": "audit",
                 },
             )
             if response.isError:

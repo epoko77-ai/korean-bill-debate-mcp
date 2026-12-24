@@ -23,7 +23,7 @@ def _complete_evidence_payload() -> dict:
 
 
 def test_issue_research_reports_evidence_depth_and_provenance() -> None:
-    result = KasmTools(create_services()).explore_issue("인공지능")
+    result = KasmTools(create_services()).explore_issue("인공지능", detail="audit")
     quality = result["quality"]
     assert quality["score"] == 100
     assert quality["evidence_sufficient"] is True
@@ -151,6 +151,7 @@ def test_english_issue_research_preserves_request_and_uses_korean_evidence_query
     result = KasmTools(create_services()).explore_issue(
         "How is the AI ecosystem bill evolving?",
         korean_query="인공지능 생태계",
+        detail="audit",
     )
 
     assert result["query"] == "How is the AI ecosystem bill evolving?"

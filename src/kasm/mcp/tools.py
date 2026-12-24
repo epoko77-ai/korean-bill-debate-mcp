@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from kasm.core.answer_brief import build_answer_brief, build_synthesis_completion_check
+from kasm.core.issue_digest import DetailLevel, build_issue_digest
 from kasm.core.quality import issue_quality
 from kasm.core.response_budget import enforce_bounded_response_budget
 from kasm.core.transport_projection import compact_answer_transport
@@ -24,8 +25,11 @@ from kasm.research.request_scope import (
     requested_result_count,
 )
 from kasm.search.bilingual import korean_committee, prepare_query
+from kasm.search.lexical import query_terms
 
 _BILL_NUMBER = re.compile(r"(?<!\d)(\d{7})(?!\d)")
+_DEFAULT_BILLS = 10
+_FULL_REMARKS = 48
 
 
 class SearchService(Protocol):
@@ -410,7 +414,7 @@ class KasmTools:
         if route.mode is ResearchExecutionMode.BOUNDED:
             return self._bounded_explore_issue(
                 query,
-                limit=requested_result_count(query) or 20,
+                limit=requested_result_count(query) or _DEFAULT_BILLS,
                 korean_query=korean_query,
                 date_from=date_from,
                 date_to=date_to,
@@ -977,7 +981,7 @@ class KasmTools:
     def explore_issue(
         self,
         query: str,
-        limit: int = 20,
+        limit: int = _DEFAULT_BILLS,
         korean_query: str | None = None,
         date_from: str | None = None,
         date_to: str | None = None,
@@ -985,52 +989,22 @@ class KasmTools:
         assembly_term: int | None = None,
         committees: list[str] | None = None,
         exhaustive: bool = False,
+        detail: DetailLevel = "standard",
     ) -> dict[str, Any]:
-        """Return one detailed, answer-ready review across every requested legislative stage.
+        """Find what was said and decided on an issue or bill, as an organized cited digest.
 
-        필수: 이 도구는 한 번만 호출하고 ``answer_brief.mandatory_coverage``를 최종 답변의
-        체크리스트로 사용하세요. 소위·상임위·본회의를 각각 독립 절로 쓰고 모든
-        ``direct_claim_evidence``를 발언자별 주장·이유·답변까지 반영해야 합니다. 본회의
-        찬반토론과 같은 발언의 ``supplemental_excerpts``를 생략하거나 짧은 발언자 목록으로
-        대체하면 미완성 답변입니다. 답변 직전 단계별 반환 건수와 후반 논거 수를 대조하세요.
+        상위 N건, 특정 법안, 정책 쟁점의 논의를 묻는 일반 질문의 기본 도구입니다. 한 번만
+        호출하세요. ``limit``는 사용자가 요구한 법안 수입니다. 결과는 법안, 회의별 핵심 발언,
+        확인 범위, 한계 순서이고 답변 형식은 ``answer_guide``에 있습니다.
 
-        상위 N건, ``5개 정도``, 중요 법안 요약처럼 범위가 제한된 일반 질문의 기본
-        도구입니다. ``limit``는 사용자가 요구한 결과 수를 그대로 반영하세요. 전건·전수·
-        빠짐없이·역대 조사는 ``exhaustive=true``로 호출하거나 ``start_research``를
-        사용하세요.
+        detail:
+        - "standard" (기본): 핵심 발언. 나머지는 ``more``에 목록과 여는 방법이 있습니다.
+        - "full": 관련 발언 전체. 사용자가 자세히 또는 전부 보여 달라고 할 때만 쓰세요.
+        - "audit": 근거 장부까지 담은 원자료(5만 자 이상). 검증 작업용입니다.
 
-        Use this as the primary tool for bounded Korean or English questions asking what happened,
-        who argued what, or how a policy and bill evolved. A single law nickname plus requested
-        subcommittee, standing-committee, and plenary stages belongs here. Call this tool once;
-        do not precede or follow it with redundant bill/meeting/speech discovery unless next_action
-        explicitly requests a continuation. Results include evidence-ranked speeches,
-        ordered multi-turn discussion threads, bill and review-report links, official provenance,
-        and live-check metadata. Long research is deliberately paged so no evidence is silently
-        truncated and no single connector request times out. Call this tool again only when
-        ``research_pagination.next_minutes_offset`` is present, using that offset and the same
-        query/date scope. If it is absent, synthesize the bounded result and disclose any deadline,
-        source, or stage gap instead of repeating discovery. Call get_bill_status only for the one
-        exact primary bill identified by the result
-        when the user needs its expert review report; never call it for every candidate.
-        It queries official Open Assembly APIs before searching the private local cache and reports
-        bounded-refresh diagnostics. When ``answer_brief`` is present it is the mandatory
-        synthesis contract. Cover every requested stage and every returned
-        ``direct_claim_evidence`` turn and every ``supplemental_excerpts`` continuation, grouping
-        only genuinely redundant arguments. Preserve enumerated reasons (first, second, final,
-        and so on) as separate subpoints instead of summarizing only the beginning of a long turn.
-        Explain the measure identity, timeline, issue map, claim/reason/response/outcome flow,
-        actor types, disposition, coverage ledger, and sources; a short speaker bullet list is not
-        complete.
-        Synthesize the answer from actual turns; do not infer a stance that is not supported by a
-        quoted speech. Put each quote's citation.official_url next
-        to the claim so the user can open and verify the original minutes immediately. Source
-        records are Korean; answer English users in English and identify translated quotations.
-        For unfamiliar English subjects, supply concise Korean keywords in korean_query.
-
-        With a durable backend, only ``exhaustive=true``, an explicit exhaustive phrase, or an
-        explicit multi-Assembly scope is routed to ``start_research``. Ordinary
-        requests use the live Open Assembly APIs and honor ``limit``. Bounded results must not be
-        described as an exhaustive inventory; expose their pagination and source coverage as-is.
+        ``more.next_minutes_offset`` continues with meetings that were not read yet; call it only
+        when the user wants more. 전건·전수·역대 조사만 ``exhaustive=true``로 호출하세요. For
+        unfamiliar English subjects give short Korean keywords in ``korean_query``.
         """
         if not query.strip():
             raise ValueError("query must not be empty")
@@ -1079,6 +1053,7 @@ class KasmTools:
                 else route.reason
             ),
             requested_stages=route.requested_stages,
+            detail=detail,
         )
 
     def _bounded_explore_issue(
@@ -1095,6 +1070,7 @@ class KasmTools:
         routing_reason: str,
         requested_stages: tuple[str, ...],
         compatibility_overrides: Mapping[str, Any] | None = None,
+        detail: DetailLevel = "standard",
     ) -> dict[str, Any]:
         """Execute one bounded catalog call without re-entering public routing."""
 
@@ -1113,6 +1089,8 @@ class KasmTools:
             # The legacy live path has one committee filter. A natural-language
             # multi-committee inventory is still bounded and is disclosed below.
             options["committee"] = committees[0]
+        if detail == "full":
+            options["remarks"] = _FULL_REMARKS
         try:
             payload = cast(
                 dict[str, Any],
@@ -1216,7 +1194,14 @@ class KasmTools:
         payload["answer_brief"] = build_answer_brief(
             payload,
             requested_stages=requested_stages,
+            **({"per_stage": _FULL_REMARKS} if detail == "full" else {}),
         )
+        if detail != "audit":
+            return build_issue_digest(
+                payload,
+                detail=detail,
+                terms=query_terms(str(payload.get("evidence_query") or prepared.search_query)),
+            )
         payload["scoped_synthesis_allowed"] = True
         payload["answer_scope"] = {
             "kind": "targeted_sufficient_not_exhaustive",

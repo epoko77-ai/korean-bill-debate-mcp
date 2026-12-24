@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections import Counter
 from datetime import UTC, date, datetime
 from itertools import count
@@ -992,7 +993,7 @@ def test_doctornow_production_layout_survives_to_answer_brief(tmp_path) -> None:
         ServiceContext(search=service, repository=service, catalog=service)  # type: ignore[arg-type]
     )
 
-    result = tools.explore_issue(INCIDENT_QUERY, limit=20, assembly_term=22)
+    result = tools.explore_issue(INCIDENT_QUERY, limit=20, assembly_term=22, detail="audit")
     brief = result["answer_brief"]
     expected = {
         "subcommittee": Counter(
@@ -1056,6 +1057,19 @@ def test_doctornow_production_layout_survives_to_answer_brief(tmp_path) -> None:
             "SELECT DISTINCT parser_version FROM speeches"
         ).fetchall()
     } == {PARSER_VERSION}
+
+    answer = tools.explore_issue(INCIDENT_QUERY, limit=20, assembly_term=22)
+    assert len(json.dumps(answer, ensure_ascii=False)) < 12_000
+    said = {
+        remark["speaker"]: remark["said"]
+        for meeting in answer["discussions"]
+        for remark in meeting["remarks"]
+        if meeting["stage"] == "본회의"
+    }
+    # The one speech against the bill keeps its stance and all three reasons.
+    opposition = next(text for speaker, text in said.items() if speaker.startswith("이소영"))
+    for part in ("반대", "첫 번째", "두 번째", "마지막으로"):
+        assert part in opposition
 
 
 def test_target_agenda_segment_keeps_followup_speakers_without_repeated_bill_number(

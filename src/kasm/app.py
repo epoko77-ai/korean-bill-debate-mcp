@@ -175,6 +175,7 @@ _TITLE_OPENING_WORDS = 3
 _AGENDA_SPEECH_LIMIT = 40
 _BRIEF_REMARK_CHARS = 40
 _MIN_ARGUMENT_CHARS = 14
+_REMARK_LIMIT = 16
 _BILL_INVENTORY_LIMIT = 50
 _SPEECH_INVENTORY_LIMIT = 50
 _LINK_INVENTORY_LIMIT = 100
@@ -497,7 +498,14 @@ class LocalServices:
         date_to: str | None = None,
         assembly_term: int | None = None,
         committee: str | None = None,
+        remarks: int = _REMARK_LIMIT,
     ) -> dict[str, Any]:
+        """Return the bills (at most *limit*) and the remarks on an issue.
+
+        "법안 3개" says nothing about how many remarks are worth reading, so remarks that
+        argue something are returned up to *remarks* even when *limit* is smaller.
+        """
+
         limit = max(1, int(limit))
         inferred_committee = committee or infer_issue_committee(query)
         speech_cache_total = self._table_count("speeches")
@@ -556,8 +564,12 @@ class LocalServices:
                     and bool(item.get("on_asked_law_agenda")),
                 )
             )
-        speeches = [self._with_adjacent_context(item) for item in ranked_speeches[:limit]]
-        speech_inventory = [self._speech_inventory_item(item) for item in all_speeches]
+        chosen = ranked_speeches[:limit] + [
+            item for item in ranked_speeches[limit:remarks] if _argues_something(item)
+        ]
+        speeches = [self._with_adjacent_context(item) for item in chosen]
+        # A cached speech that shares only "개정" with the question is not omitted evidence.
+        speech_inventory = [self._speech_inventory_item(item) for item in ranked_speeches]
 
         bill_cache_total = self._table_count("bills")
         all_bills = self.search_bills(

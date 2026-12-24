@@ -8,6 +8,7 @@ import re
 import time
 import urllib.parse
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -130,9 +131,28 @@ _NAMED_MEASURE_REFERENCE = re.compile(
 _LIVE_BILL_INVENTORY_LIMIT = 50
 _LIVE_MEETING_INVENTORY_LIMIT = 50
 _TARGETED_DEADLINE_SECONDS = 120.0
+# When the best meetings say nothing on the subject, read on within the same request.
+_FURTHER_WINDOWS = 2
+_FURTHER_READING_SECONDS = 20.0
+_SPEECH_ID = re.compile(
+    r"(?P<meeting>kna:(?P<term>\d+):(?P<kind>[a-z]+):(?P<date>\d{4}-\d{2}-\d{2}):.+):speech-\d+"
+)
 _STRUCTURAL_SPEAKER_LABELS = frozenset(
     {"소위", "소위원회", "의안", "안건", "보고", "심사경과", "심사경과보고"}
 )
+
+
+@dataclass(slots=True)
+class _MinutesReading:
+    """How far the ranked candidate meetings of one search have been read."""
+
+    candidates: list[dict[str, Any]]
+    offset: int
+    window: list[dict[str, Any]] = field(default_factory=list)
+    attempted: int = 0
+    cache_reused: int = 0
+    ingested: int = 0
+    failures: int = 0
 
 
 class LiveAssemblyServices:
@@ -171,6 +191,7 @@ class LiveAssemblyServices:
         self._latest_bill_inventory: list[dict[str, Any]] = []
         self._latest_meeting_inventory: list[dict[str, Any]] = []
         self._broad_bill_terms: list[str] = []
+        self._reading: _MinutesReading | None = None
         self.last_law_names: list[dict[str, Any]] = []
 
     def search_bills(self, query: str, **filters: Any) -> list[dict[str, Any]]:
@@ -287,10 +308,48 @@ class LiveAssemblyServices:
         return self.local.search(query, **{**filters, "assembly_term": term})
 
     def get(self, speech_id: str) -> dict[str, Any] | None:
-        return self.local.get(speech_id)
+        found = self.local.get(speech_id)
+        if found is None and self._restore_minutes(speech_id):
+            found = self.local.get(speech_id)
+        return found
 
     def context(self, speech_id: str, before: int = 2, after: int = 2) -> dict[str, Any]:
+        if self.local.get(speech_id) is None:
+            self._restore_minutes(speech_id)
         return self.local.context(speech_id, before, after)
+
+    def _restore_minutes(self, speech_id: str) -> bool:
+        """Read the minutes behind a speech ID that this server has not cached.
+
+        A hosted request can reach another instance than the one that gave the ID. The ID
+        names the date and kind of the meeting, which is enough to find its official row.
+        """
+
+        parts = _SPEECH_ID.fullmatch(speech_id)
+        if parts is None:
+            return False
+        on_date: dict[str, str | int] = {
+            "DAE_NUM": int(parts["term"]),
+            "CONF_DATE": parts["date"],
+        }
+        searches: list[tuple[MeetingSource, dict[str, str | int]]]
+        if parts["kind"] == MeetingSource.PLENARY:
+            searches = [(MeetingSource.PLENARY, on_date)]
+        else:
+            searches = [
+                (MeetingSource.COMMITTEE, on_date),
+                (MeetingSource.SUBCOMMITTEE, {"ERACO": f"제{parts['term']}대"}),
+            ]
+        rows = [
+            row
+            for found in self._fetch_meeting_rows(searches, deadline_at=None)
+            for row in found or ()
+            if _optional_minutes_url(row) and _meeting_id_of(row) == parts["meeting"]
+        ]
+        if not rows:
+            return False
+        self.pipeline.sync(distinct_minutes_rows(rows)[0])
+        return True
 
     def explore_issue(
         self,
@@ -302,6 +361,7 @@ class LiveAssemblyServices:
         minutes_offset: int = 0,
         assembly_term: int | None = None,
         committee: str | None = None,
+        remarks: int | None = None,
     ) -> dict[str, Any]:
         measure_hint = resolve_measure_alias(query)
         targeted_deadline_at = (
@@ -354,16 +414,24 @@ class LiveAssemblyServices:
             "date_to": local_date_to,
             "assembly_term": term,
         }
+        if remarks is not None:
+            local_options["remarks"] = remarks
         # The exact-measure refresh already applies the committee to committee
         # metadata. Do not apply it to local evidence search or plenary turns vanish.
         local_committee = committee
         if local_committee is not None:
             local_options["committee"] = local_committee
-        result = self.local.explore_issue(
-            evidence_query,
-            local_limit,
-            **local_options,
-        )
+        searched_at = time.perf_counter()
+        result = self.local.explore_issue(evidence_query, local_limit, **local_options)
+        for _ in range(_FURTHER_WINDOWS):
+            if (
+                measure_hint is not None
+                or result.get("speeches")
+                or time.perf_counter() - searched_at > _FURTHER_READING_SECONDS
+                or not self._read_further_minutes()
+            ):
+                break
+            result = self.local.explore_issue(evidence_query, local_limit, **local_options)
         result["query"] = asked
         if self.last_law_names:
             result["law_name_resolution"] = self.last_law_names
@@ -1597,7 +1665,10 @@ class LiveAssemblyServices:
             if subcommittee_rows is not None:
                 api_calls += 1
                 # These rows carry no topic filter, so they keep the original window.
-                rows.extend(_filter_meeting_rows_by_scope(subcommittee_rows, scope, queried_months))
+                listed = _filter_meeting_rows_by_scope(subcommittee_rows, scope, queried_months)
+                if scope.get("candidate_basis") == "agenda_title_topic":
+                    listed = _sittings_of_same_committees(listed, rows)
+                rows.extend(listed)
             deadline_exceeded = deadline_exceeded or self._deadline_expired(deadline_at)
         rows = _filter_meeting_rows_by_scope(rows, scope, effective_queried_months)
         candidates = distinct_minutes_rows(tuple(rows))
@@ -1647,10 +1718,6 @@ class LiveAssemblyServices:
                 "elapsed_seconds": elapsed_seconds,
             }
             return
-        ingested = 0
-        cache_reused = 0
-        failures = 0
-        attempted = 0
         effective_minutes_limit = self.max_minutes_per_request
         if measure_hint is not None:
             # A named-measure search normally yields only a handful of milestone
@@ -1667,9 +1734,55 @@ class LiveAssemblyServices:
             window = ordered_candidates[candidate_offset : candidate_offset + targeted_limit]
         else:
             window = candidates[candidate_offset : candidate_offset + self.max_minutes_per_request]
-        bounded_core_urls = [
-            value for row in window if (value := _optional_minutes_url(row)) is not None
-        ]
+        self.last_refresh = {
+            "meeting_api_calls": api_calls,
+            "meeting_candidates": len(candidates),
+            "targeted_measure": measure_hint is not None,
+            "exact_bill_numbers": list(exact_numbers),
+            "deadline_seconds": (
+                self.targeted_deadline_seconds if measure_hint is not None else None
+            ),
+            "deadline_exceeded": deadline_exceeded,
+            "minutes_limit": effective_minutes_limit,
+            "broad_bill_terms_first_page_only": list(self._broad_bill_terms),
+            "months_queried": effective_queried_months,
+            "query_marker_months": queried_months,
+            "temporal_scope": scope,
+            "candidate_offset": candidate_offset,
+            "elapsed_seconds": elapsed_seconds,
+        }
+        self._reading = _MinutesReading(candidates=candidates, offset=candidate_offset)
+        self._read_minutes(self._reading, window, deadline_at=deadline_at)
+
+    def _read_further_minutes(self) -> bool:
+        """Read the next candidate meetings of the last search, if any are left."""
+
+        reading = self._reading
+        scope = self.last_refresh.get("temporal_scope") or {}
+        if (
+            reading is None
+            or not self.last_refresh.get("has_more")
+            # Without a matching agenda title the candidates are merely recent meetings.
+            or scope.get("candidate_basis") != "agenda_title_topic"
+        ):
+            return False
+        start = reading.offset + reading.attempted
+        window = reading.candidates[start : start + self.max_minutes_per_request]
+        before = reading.attempted
+        self._read_minutes(reading, window, deadline_at=None)
+        return reading.attempted > before
+
+    def _read_minutes(
+        self,
+        reading: _MinutesReading,
+        window: list[dict[str, Any]],
+        *,
+        deadline_at: float | None,
+    ) -> None:
+        """Download, store and account for one window of candidate meetings."""
+
+        started_at = time.perf_counter()
+        deadline_exceeded = bool(self.last_refresh.get("deadline_exceeded"))
         cached_current_urls = {
             str(item.get("official_url") or "")
             for item in self._latest_meeting_inventory
@@ -1687,8 +1800,8 @@ class LiveAssemblyServices:
             for row in window:
                 official_url = _optional_minutes_url(row)
                 if official_url in cached_current_urls:
-                    attempted += 1
-                    cache_reused += 1
+                    reading.attempted += 1
+                    reading.cache_reused += 1
                     self._minutes_failed_urls.discard(official_url or "")
                     continue
                 try:
@@ -1696,21 +1809,22 @@ class LiveAssemblyServices:
                     if fetched is not None:
                         self.pipeline.store(row, fetched)
                 except (OSError, RuntimeError, ValueError):
-                    attempted += 1
-                    failures += 1
+                    reading.attempted += 1
+                    reading.failures += 1
                     if official_url:
                         self._minutes_failed_urls.add(official_url)
                     continue
                 if fetched is None:
                     deadline_exceeded = True
                     break
-                attempted += 1
+                reading.attempted += 1
                 if official_url:
                     self._minutes_failed_urls.discard(official_url)
-                ingested += 1
-        deadline_exceeded = deadline_exceeded or self._deadline_expired(deadline_at)
+                reading.ingested += 1
+        reading.window.extend(window)
+        candidates = reading.candidates
         self._latest_meeting_inventory = _meeting_inventory(self.database, candidates)
-        next_offset = candidate_offset + attempted
+        next_offset = reading.offset + reading.attempted
         has_more = next_offset < len(candidates)
         candidate_urls = {
             candidate_url
@@ -1718,42 +1832,35 @@ class LiveAssemblyServices:
             if (candidate_url := _optional_minutes_url(row)) is not None
         }
         failed_urls = sorted(self._minutes_failed_urls.intersection(candidate_urls))
-        self.last_refresh = {
-            "meeting_api_calls": api_calls,
-            "meeting_candidates": len(candidates),
-            "targeted_measure": measure_hint is not None,
-            "exact_bill_numbers": list(exact_numbers),
-            "bounded_core_candidates": len(window),
-            "bounded_core_attempted": attempted,
-            "bounded_core_official_urls": bounded_core_urls,
-            "attempted_candidate_count": min(len(candidates), next_offset),
-            "checked_candidate_count": sum(
-                item.get("full_text_loaded") is True for item in self._latest_meeting_inventory
-            ),
-            "unselected_candidate_count": max(0, len(candidates) - next_offset),
-            "deadline_seconds": (
-                self.targeted_deadline_seconds if measure_hint is not None else None
-            ),
-            "deadline_exceeded": deadline_exceeded,
-            "deadline_skipped_count": max(0, len(window) - attempted),
-            "minutes_ingested": ingested,
-            "minutes_cache_reused": cache_reused,
-            "minutes_failures": len(failed_urls),
-            "minutes_failures_in_window": failures,
-            "failed_official_urls": failed_urls,
-            "minutes_limit": effective_minutes_limit,
-            "broad_bill_terms_first_page_only": list(self._broad_bill_terms),
-            "months_queried": effective_queried_months,
-            "query_marker_months": queried_months,
-            "temporal_scope": scope,
-            "candidate_offset": candidate_offset,
-            "next_minutes_offset": next_offset if has_more else None,
-            "has_more": has_more,
-            "elapsed_seconds": {
-                **elapsed_seconds,
-                "minutes": round(time.perf_counter() - candidates_at, 1),
-            },
-        }
+        elapsed_seconds = self.last_refresh.setdefault("elapsed_seconds", {})
+        elapsed_seconds["minutes"] = round(
+            elapsed_seconds.get("minutes", 0.0) + time.perf_counter() - started_at, 1
+        )
+        self.last_refresh.update(
+            {
+                "bounded_core_candidates": len(reading.window),
+                "bounded_core_attempted": reading.attempted,
+                "bounded_core_official_urls": [
+                    value
+                    for row in reading.window
+                    if (value := _optional_minutes_url(row)) is not None
+                ],
+                "attempted_candidate_count": min(len(candidates), next_offset),
+                "checked_candidate_count": sum(
+                    item.get("full_text_loaded") is True for item in self._latest_meeting_inventory
+                ),
+                "unselected_candidate_count": max(0, len(candidates) - next_offset),
+                "deadline_exceeded": deadline_exceeded or self._deadline_expired(deadline_at),
+                "deadline_skipped_count": max(0, len(reading.window) - reading.attempted),
+                "minutes_ingested": reading.ingested,
+                "minutes_cache_reused": reading.cache_reused,
+                "minutes_failures": len(failed_urls),
+                "minutes_failures_in_window": reading.failures,
+                "failed_official_urls": failed_urls,
+                "next_minutes_offset": next_offset if has_more else None,
+                "has_more": has_more,
+            }
+        )
 
     def _months_for_query(
         self,
@@ -2947,6 +3054,36 @@ def _bound_measure_threads(
         )
         bounded.append(thread)
     return bounded
+
+
+def _meeting_id_of(row: dict[str, Any]) -> str | None:
+    try:
+        # Only the ID is wanted; the record itself is stored with the hash of its minutes.
+        return meeting_from_open_assembly_row(row, source_hash="id-only").id
+    except (TypeError, ValueError):
+        return None
+
+
+def _sittings_of_same_committees(
+    listed: Iterable[dict[str, Any]], on_topic: Iterable[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Keep the listed subcommittee sittings of committees that had the topic on an agenda.
+
+    The official list of subcommittee sittings names no agenda. Taken whole, it offers the
+    sittings of ten unrelated committees as unread evidence on every question.
+    """
+
+    committees = {
+        name
+        for row in on_topic
+        if classify_meeting(row) is not MeetingSource.PLENARY
+        and (name := _value(row, "COMM_NAME", "CMIT_NM"))
+    }
+    return [
+        row
+        for row in listed
+        if (name := _value(row, "CMIT_NM")) and any(name in known for known in committees)
+    ]
 
 
 def _filter_meeting_rows_by_scope(
