@@ -38,6 +38,18 @@
   correctly.
 - A dropped connection to the Open Assembly portal is tried again, instead of failing the answer.
 - Supporting text longer than 100,000 characters no longer stops the bill ranking with an error.
+- Everyday law names now find their bills. No official title contains 채용절차법 or 스토킹방지법, so 40 of
+  44 common names found nothing, and some answers listed unrelated bills instead. The dictionary
+  gains 40 reviewed laws and terms, each checked against the official bill list. Any other name is shortened
+  step by step until the official search returns a bill, and `law_name_resolution` says which words
+  were used and which laws they found.
+- Remarks that only run a meeting ("정부 측 의견 말씀해 주십시오.") and sentences broken off after a few
+  words no longer take the place of evidence. Short positions ("검토의견에 동의합니다."), votes, and
+  replies to a question stay. `procedural_context_omitted_count` reports how many were left out.
+- Speeches made while a bill was the only one under discussion count as evidence on that law even
+  when nobody repeats its name, and so do speeches that cite its full title. Bills examined together
+  are not told apart this way.
+- A crowded stage keeps the turns closest to the evidence instead of the first ones it met.
 - A judiciary-committee result is no longer listed as the final result in the bill inventory.
 - Agenda text extracted from minutes no longer overwrites official bill metadata. A first request
   could lose proposer and dates and return the minutes PDF as the bill URL.

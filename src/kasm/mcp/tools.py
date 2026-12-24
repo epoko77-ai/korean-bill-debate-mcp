@@ -327,8 +327,10 @@ class KasmTools:
             **{k: v for k, v in filters.items() if v is not None},
         )
         results = to_jsonable(result) or []
+        law_names = to_jsonable(getattr(catalog, "last_law_names", None))
         return {
             **prepared.metadata(),
+            **({"law_name_resolution": law_names} if law_names else {}),
             "results": results,
             "selection": {
                 "mode": "ranked_core",
@@ -1645,6 +1647,7 @@ def _order_answer_first(payload: dict[str, Any]) -> None:
         "stage_coverage",
         "research_pagination",
         "query",
+        "law_name_resolution",
         "evidence_query",
     )
     ordered = {name: payload[name] for name in priority if name in payload}

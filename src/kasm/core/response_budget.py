@@ -45,6 +45,7 @@ _TOP_LEVEL_PRIORITY = (
     "stage_coverage",
     "research_pagination",
     "query",
+    "law_name_resolution",
     "evidence_query",
     "quality",
     "provenance",

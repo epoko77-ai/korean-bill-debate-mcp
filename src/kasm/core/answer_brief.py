@@ -12,6 +12,8 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from .remarks import RemarkKind, classify_remark
+
 _DEFAULT_STAGES = ("subcommittee", "standing_committee", "plenary")
 _COMPLETE_STAGE_STATES = {
     "discussion_found",
@@ -26,6 +28,7 @@ _MANDATORY_PREVIEW_BYTES = 720
 _MANDATORY_SUPPLEMENTAL_PREVIEW_BYTES = 960
 _MIN_SUBSTANTIVE_EXCERPT_BYTES = 450
 _MAX_EVIDENCE_PER_STAGE = 16
+_QUESTION_TAIL_CHARS = 30
 _ARGUMENT_MARKER = re.compile(r"(?m)(첫째|첫\s*번째|둘째|두\s*번째|셋째|세\s*번째|마지막으로)")
 _DERIVED_GAP_KINDS = {
     "attributed_evidence_omitted",
@@ -54,7 +57,7 @@ def build_answer_brief(
 
     meeting_index, stage_by_meeting = _meeting_index(payload, coverage_stages)
     direct_by_stage = _direct_evidence(payload, requested, stage_by_meeting)
-    context_by_stage = _context_evidence(
+    context_by_stage, procedural_by_stage = _context_evidence(
         payload,
         requested,
         stage_by_meeting,
@@ -80,7 +83,8 @@ def build_answer_brief(
         stage_coverage = _mapping(coverage_stages.get(stage))
         direct = _dedupe_evidence(direct_by_stage.get(stage, []))
         context = _dedupe_evidence(context_by_stage.get(stage, []))
-        evidence = (direct + context)[:_MAX_EVIDENCE_PER_STAGE]
+        evidence = direct[:_MAX_EVIDENCE_PER_STAGE]
+        evidence += _nearest_context(context, direct, _MAX_EVIDENCE_PER_STAGE - len(evidence))
         all_direct_ids = _evidence_ids(direct, use="direct_claim_evidence")
         returned_direct_ids = {
             value for value in _evidence_ids(evidence, use="direct_claim_evidence") if value
@@ -157,6 +161,7 @@ def build_answer_brief(
             "context_only_returned_count": len(returned_context_ids),
             "context_omitted_count": max(0, len(all_context_ids) - len(returned_context_ids)),
             "context_transport_omitted_count": 0,
+            "procedural_context_omitted_count": procedural_by_stage.get(stage, 0),
             "meeting_counts": {
                 "discovered_count": candidate_meetings,
                 "checked_count": checked_meetings,
@@ -1060,8 +1065,15 @@ def _context_evidence(
     requested: list[str],
     stage_by_meeting: Mapping[str, str],
     direct_ids: set[str],
-) -> dict[str, list[dict[str, Any]]]:
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
+    """Return the turns around the direct evidence, and how many only ran the meeting.
+
+    "정부 측 의견 말씀해 주십시오." explains nothing, so it must not take the place of an
+    argument. A bare "예, 그렇습니다." stays only right after the question that it answers.
+    """
+
     result: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    procedural: dict[str, int] = defaultdict(int)
     seen = set(direct_ids)
     for thread in _sequence_of_mappings(payload.get("discussion_threads")):
         meeting_id = str(thread.get("meeting_id") or "")
@@ -1070,12 +1082,24 @@ def _context_evidence(
         )
         if not stage:
             stage = "unassigned"
+        question_open = False
         for turn in _sequence_of_mappings(thread.get("turns")):
             speech_id = str(turn.get("speech_id") or "")
+            text = str(turn.get("text") or "")
+            kind = classify_remark(text, turn.get("speaker_role") or turn.get("role"))
+            informative = (
+                speech_id in direct_ids
+                or kind in (RemarkKind.SUBSTANTIVE, RemarkKind.VOTE)
+                or (kind is RemarkKind.REPLY and question_open)
+            )
+            question_open = informative and "?" in text.rstrip()[-_QUESTION_TAIL_CHARS:]
             if speech_id and speech_id in seen:
                 continue
             if speech_id:
                 seen.add(speech_id)
+            if not informative:
+                procedural[stage] += 1
+                continue
             merged = dict(turn)
             merged.setdefault("meeting_id", meeting_id)
             merged.setdefault("meeting", thread.get("meeting"))
@@ -1085,7 +1109,34 @@ def _context_evidence(
             result[stage].append(_evidence_projection(merged, stage, direct=False))
     for stage in requested:
         result.setdefault(stage, [])
-    return dict(result)
+    return dict(result), dict(procedural)
+
+
+def _nearest_context(
+    context: list[dict[str, Any]], direct: list[dict[str, Any]], room: int
+) -> list[dict[str, Any]]:
+    """Keep the turns closest to the direct evidence, in their original order."""
+
+    if room <= 0:
+        return []
+    if len(context) <= room:
+        return context
+
+    def distance(item: dict[str, Any]) -> int:
+        return min(
+            (
+                abs(_integer(item.get("sequence"), fallback=0) - _integer(value, fallback=0))
+                for value in (
+                    other.get("sequence")
+                    for other in direct
+                    if other.get("meeting_id") == item.get("meeting_id")
+                )
+            ),
+            default=1_000_000,
+        )
+
+    nearest = sorted(range(len(context)), key=lambda index: (distance(context[index]), index))
+    return [context[index] for index in sorted(nearest[:room])]
 
 
 def _evidence_projection(item: Mapping[str, Any], stage: str, *, direct: bool) -> dict[str, Any]:

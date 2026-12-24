@@ -34,6 +34,7 @@ from kasm.app import (
 from kasm.core.models import BillDocument
 from kasm.core.quality import issue_quality
 from kasm.core.relations import ANSWERING_ROLES
+from kasm.core.remarks import RemarkKind, classify_remark
 from kasm.mcp.tools import ServiceContext, extract_bill_numbers
 from kasm.research.assembly_terms import (
     assembly_term as official_assembly_term,
@@ -43,6 +44,7 @@ from kasm.research.assembly_terms import (
 )
 from kasm.research.relevance import is_generic_term, is_policy_action
 from kasm.research.request_scope import requested_stages
+from kasm.search.law_names import everyday_law_names, law_name_steps
 from kasm.search.lexical import WORDS, query_terms
 from kasm.search.measure_aliases import MeasureAliasHint, resolve_measure_alias
 from kasm.search.terminology import LEGAL_TERMINOLOGY
@@ -60,6 +62,8 @@ _NUMBERED_SCOPE_TERM = re.compile(
     r"^제?\d+(?:년도?|월|일|개|건|대|차|번|호|명)?(?:에서|부터|까지|에|의|은|는|을|를|이|가|도)?$"
 )
 _LITERAL_BILL_ROW_LIMIT = 100
+_LAW_TITLE_SAMPLE = 3
+_BILL_KIND = re.compile(r"\s*(?:일부개정|전부개정|폐지)?(?:법률안|법안)(?:\s*\([^()]*\))*\s*$")
 _AGENDA_TERM_LIMIT = 4
 _HISTORY_TERMS = ("과거부터", "처음부터", "현재까지", "지금까지", "전체 경과", "시계열")
 _STOPWORDS = {
@@ -161,6 +165,7 @@ class LiveAssemblyServices:
         self._latest_bill_inventory: list[dict[str, Any]] = []
         self._latest_meeting_inventory: list[dict[str, Any]] = []
         self._broad_bill_terms: list[str] = []
+        self.last_law_names: list[dict[str, Any]] = []
 
     def search_bills(self, query: str, **filters: Any) -> list[dict[str, Any]]:
         term = self._selected_assembly_term(query, filters)
@@ -173,6 +178,7 @@ class LiveAssemblyServices:
                 _BOUNDED_PROPOSAL_DISCOVERY_LIMIT,
             )
         filters["assembly_term"] = term
+        query = self._with_official_law_names(query, assembly_term=term)
         self._refresh_bills(
             query=query,
             assembly_term=term,
@@ -295,6 +301,21 @@ class LiveAssemblyServices:
         targeted_deadline_at = (
             self._monotonic() + self.targeted_deadline_seconds if measure_hint is not None else None
         )
+        asked = query
+        if measure_hint is None:
+            query = self._with_official_law_names(
+                query,
+                assembly_term=self._selected_assembly_term(
+                    query,
+                    {
+                        "assembly_term": assembly_term,
+                        "date_from": date_from,
+                        "date_to": date_to,
+                    },
+                ),
+            )
+        else:
+            self.last_law_names = []
         term = self._hydrate_issue(
             query,
             {
@@ -337,7 +358,9 @@ class LiveAssemblyServices:
             local_limit,
             **local_options,
         )
-        result["query"] = query
+        result["query"] = asked
+        if self.last_law_names:
+            result["law_name_resolution"] = self.last_law_names
         if measure_hint is not None:
             result["evidence_query"] = evidence_query
             _filter_issue_to_measure_family(
@@ -945,6 +968,51 @@ class LiveAssemblyServices:
                     }
                 )
         return rows
+
+    def _with_official_law_names(self, query: str, *, assembly_term: int) -> str:
+        """Replace the everyday name of a law with the wording that official titles use.
+
+        "채용절차법" occurs in no title, so nothing is found until the search uses 채용절차.
+        Each name is resolved only when the official search returns no bill for it.
+        """
+
+        self.last_law_names = []
+        if extract_bill_numbers(query) or infer_bill_title_query(query):
+            return query
+        topics: dict[str, str] = {}
+        for name in everyday_law_names(query):
+            if self._bill_titles(name, assembly_term=assembly_term):
+                continue
+            for step in law_name_steps(name):
+                titles = self._bill_titles(step.title_part, assembly_term=assembly_term)
+                if not titles:
+                    continue
+                topics[name] = step.topic
+                self.last_law_names.append(
+                    {
+                        "asked": name,
+                        "searched": step.title_part,
+                        "official_titles": titles[:_LAW_TITLE_SAMPLE],
+                        "instruction": (
+                            f"'{name}'이라는 의안명은 없어 '{step.title_part}'(으)로 찾았습니다. "
+                            "같은 법인지 의안명을 확인하고, 다르면 다르다고 밝히세요."
+                        ),
+                    }
+                )
+                break
+        # The whole word goes, so that no particle is left on the replacement.
+        return WORDS.sub(lambda word: topics.get(query_terms(word[0])[-1], word[0]), query)
+
+    def _bill_titles(self, title_part: str, *, assembly_term: int) -> list[str]:
+        """Return the distinct laws on the first page of an official title search."""
+
+        page = self.client.fetch_page(
+            BILL_DATASET,
+            page_size=_LITERAL_BILL_ROW_LIMIT,
+            parameters={"AGE": assembly_term, "BILL_NAME": title_part},
+        )
+        names = (_value(row, "BILL_NAME", "BILL_NM") or "" for row in page.rows)
+        return list(dict.fromkeys(_BILL_KIND.sub("", name).strip() for name in names if name))
 
     def _fetch_topic_bills(
         self,
@@ -2663,6 +2731,8 @@ def _measure_discussion_segment_rows(
                     continue
                 if position in anchor_set:
                     result[speech_id] = anchor_kinds[position]
+                elif classify_remark(text, row.get("speaker_role")) is RemarkKind.PROCEDURAL:
+                    result[speech_id] = "short_context"
                 elif position == end and end > last:
                     result[speech_id] = (
                         "government_response"

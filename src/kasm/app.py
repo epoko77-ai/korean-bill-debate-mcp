@@ -6,7 +6,8 @@ import hashlib
 import math
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from dataclasses import fields
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from typing import Any
 from kasm.core.models import Bill, Meeting, Speech, pending_bill_progress
 from kasm.core.quality import issue_quality
 from kasm.core.relations import infer_question_answer_relations
+from kasm.core.remarks import RemarkKind, classify_remark
 from kasm.indexing.embeddings import HashEmbeddingProvider, SentenceTransformersProvider
 from kasm.indexing.vector import ExactVectorIndex, FaissVectorIndex
 from kasm.mcp.tools import ServiceContext, extract_bill_numbers
@@ -27,9 +29,10 @@ from kasm.research.relevance import (
 )
 from kasm.search.filters import SearchFilters
 from kasm.search.hybrid import HybridSearch
+from kasm.search.law_names import law_subject
 from kasm.search.lexical import WORDS, LexicalSearch, fts_match_expression, query_terms
 from kasm.search.semantic import SemanticSearch
-from kasm.search.terminology import LEGAL_TERMINOLOGY
+from kasm.search.terminology import LEGAL_TERMINOLOGY, TermCategory
 from kasm.storage.database import Database
 from kasm.storage.repositories import (
     BillDocumentRepository,
@@ -165,11 +168,13 @@ _ASKS_OFFICIALS = re.compile(r"(?:정부|장관|차관|부처)(?:의|측)?\s*(?:
 _ANSWERING_SPEAKER = re.compile(
     r"^\s*(?:증인|정부위원)|총리|장관|차관|처장|청장|실장|국장|과장|정책관|심의관"
 )
-_PROCEDURAL_REMARK = re.compile(
-    r"상정합니다|상정하겠습니다|개회하겠습니다|개의하겠습니다|가결되었음을선포|산회를선포"
-    r"|정회를선포|정회하겠습니다|이의없으시|선서,?본인은"
-)
 _LAW_NAME = re.compile(r"^.+?(?:법률|법)(?=\s|안|$)")
+# "국가를 당사자로 하는" names one law; its first word alone names any of them.
+_TITLE_OPENING_WORDS = 3
+# An agenda label can outlast its bill when the minutes print no next heading.
+_AGENDA_SPEECH_LIMIT = 40
+_BRIEF_REMARK_CHARS = 40
+_MIN_ARGUMENT_CHARS = 14
 _BILL_INVENTORY_LIMIT = 50
 _SPEECH_INVENTORY_LIMIT = 50
 _LINK_INVENTORY_LIMIT = 100
@@ -228,22 +233,7 @@ class LocalServices:
         # inventory builders deliberately pass the complete cache row count so
         # the core selection can be accompanied by a lossless candidate map.
         limit = max(1, int(filters.get("limit", 10)))
-        search_filters = SearchFilters(
-            **{
-                key: filters[key]
-                for key in (
-                    "assembly_term",
-                    "committee",
-                    "speaker",
-                    "speaker_role",
-                    "organization",
-                    "meeting_type",
-                    "date_from",
-                    "date_to",
-                )
-                if filters.get(key) is not None
-            }
-        )
+        search_filters = _search_filters(filters)
         rows = (
             self.hybrid.search(
                 query,
@@ -255,6 +245,11 @@ class LocalServices:
             else self.lexical.search(query, search_filters, candidate_limit=limit)
         )
         include_context = filters.get("include_context", True)
+        return self._speech_items(rows, terms, include_context=include_context)
+
+    def _speech_items(
+        self, rows: Iterable[dict[str, Any]], terms: list[str], *, include_context: bool
+    ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for rank, row in enumerate(rows, 1):
             item = dict(row)
@@ -510,23 +505,32 @@ class LocalServices:
             query, self._bills_by_number(extract_bill_numbers(query))
         )
         spoken_terms = _spoken_terms(subject_terms)
-        all_speeches = self.search(
-            " ".join(spoken_terms) if spoken_terms and self.hybrid is None else query,
-            limit=max(1, speech_cache_total),
-            include_context=False,
-            committee=inferred_committee,
+        speech_options: dict[str, Any] = {
+            "limit": max(1, speech_cache_total),
+            "include_context": False,
+            "committee": inferred_committee,
             **({"date_from": date_from} if date_from else {}),
             **({"date_to": date_to} if date_to else {}),
             **({"assembly_term": assembly_term} if assembly_term is not None else {}),
+        }
+        all_speeches = self.search(
+            " ".join(spoken_terms) if spoken_terms and self.hybrid is None else query,
+            **speech_options,
         )
+        if self.hybrid is None:
+            all_speeches = self._with_title_citations(all_speeches, subject_terms, speech_options)
+            all_speeches = self._with_agenda_speeches(all_speeches, subject_terms, speech_options)
         ranked_speeches = list(all_speeches)
         if self.hybrid is None:
             content_terms = set(query_terms(" ".join(spoken_terms)))
-            required = min(2, len(_concepts(content_terms)))
+            required = min(2, len(_concepts(content_terms, spoken_terms)))
             focused = [
                 item
                 for item in ranked_speeches
-                if len(_concepts(content_terms.intersection(item["matched_terms"]))) >= required
+                if len(
+                    _concepts(content_terms.intersection(item["matched_terms"]), spoken_terms)
+                )
+                >= required
             ]
             if focused:
                 ranked_speeches = focused
@@ -545,7 +549,11 @@ class LocalServices:
             ranked_speeches.sort(
                 key=lambda item: (
                     asks_officials and not _is_answering_official(item),
-                    _is_procedural(str(item.get("text") or "")),
+                    not _argues_something(item),
+                    # A debate held on the law itself comes before a passing mention of it.
+                    not item.get("on_asked_law_agenda", False),
+                    len(str(item.get("text") or "")) < _BRIEF_REMARK_CHARS
+                    and bool(item.get("on_asked_law_agenda")),
                 )
             )
         speeches = [self._with_adjacent_context(item) for item in ranked_speeches[:limit]]
@@ -671,6 +679,67 @@ class LocalServices:
         }
         payload["quality"] = issue_quality(payload)
         return payload
+
+    def _with_title_citations(
+        self,
+        speeches: list[dict[str, Any]],
+        subject_terms: Iterable[str],
+        options: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Add speeches that cite the full title of a law asked for by its everyday name.
+
+        In committee, 스토킹방지법 is read out as "스토킹방지 및 피해자보호 등에 관한 법률".
+        """
+
+        found = {str(item["speech_id"]): item for item in speeches}
+        for term in subject_terms:
+            title = _statute_title(term)
+            words = title.split()
+            if title == term or len(words) < 2:
+                continue
+            opening = _letters(" ".join(words[:_TITLE_OPENING_WORDS]))
+            for item in self.search(words[0], **options):
+                if opening not in _letters(str(item.get("text") or "")):
+                    continue
+                known = found.setdefault(str(item["speech_id"]), item)
+                known["matched_terms"] = list(
+                    dict.fromkeys((*known["matched_terms"], term, *_spoken_terms((term,))))
+                )
+        return list(found.values())
+
+    def _with_agenda_speeches(
+        self,
+        speeches: list[dict[str, Any]],
+        subject_terms: Iterable[str],
+        options: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Add what was said while a bill on the subject was the only one on the table.
+
+        Members then argue about "과태료" or "형벌" without repeating the name of the bill.
+        """
+
+        subjects = {
+            term: _letters(" ".join(_statute_title(term).split()[:_TITLE_OPENING_WORDS]))
+            for term in subject_terms
+            if not is_policy_action(term)
+        }
+        filters = _search_filters(options)
+        found = {str(item["speech_id"]): item for item in speeches}
+        for meeting_id, agenda in self.lexical.single_bill_agendas(filters):
+            title = _letters(agenda)
+            named = [term for term, opening in subjects.items() if opening and opening in title]
+            if not named:
+                continue
+            rows = self.lexical.under_agenda(meeting_id, agenda, limit=_AGENDA_SPEECH_LIMIT)
+            for item in self._speech_items(rows, list(subjects), include_context=False):
+                known = found.setdefault(str(item["speech_id"]), item)
+                known["matched_terms"] = list(
+                    dict.fromkeys(
+                        (*known["matched_terms"], *named, *_spoken_terms(named))
+                    )
+                )
+                known["on_asked_law_agenda"] = any(term.endswith("법") for term in named)
+        return list(found.values())
 
     def _table_count(self, table: str) -> int:
         if table not in {"bills", "speeches"}:
@@ -1080,29 +1149,54 @@ def _is_answering_official(speech: dict[str, Any]) -> bool:
     return _ANSWERING_SPEAKER.search(speaker) is not None
 
 
-def _is_procedural(text: str) -> bool:
-    """Return whether a short remark only moves the sitting along or swears someone in."""
+def _argues_something(speech: dict[str, Any]) -> bool:
+    """Return whether a speech can support a claim; the others are listed after it."""
 
-    return len(text) <= 600 and _PROCEDURAL_REMARK.search(re.sub(r"\s+", "", text)) is not None
-
-
-def _spoken_terms(subject_terms: Iterable[str]) -> list[str]:
-    """Add the reviewed one-word names of a subject, because speakers rarely use its title."""
-
-    return list(
-        dict.fromkeys(
-            form
-            for term in subject_terms
-            for form in LEGAL_TERMINOLOGY.surfaces(term)
-            if form == term or " " not in form
-        )
+    text = str(speech.get("text") or "")
+    return (
+        len(_letters(text)) >= _MIN_ARGUMENT_CHARS
+        and classify_remark(text, speech.get("speaker_role")) is RemarkKind.SUBSTANTIVE
     )
 
 
-def _concepts(terms: Iterable[str]) -> set[str]:
+def _search_filters(options: dict[str, Any]) -> SearchFilters:
+    names = (field.name for field in fields(SearchFilters))
+    return SearchFilters(
+        **{name: options[name] for name in names if options.get(name) is not None}
+    )
+
+
+def _statute_title(term: str) -> str:
+    """Return the official title of a law known by an everyday name, or the term itself."""
+
+    return LEGAL_TERMINOLOGY.canonicalize(term, category=TermCategory.STATUTE)
+
+
+def _letters(text: str) -> str:
+    """Drop spaces, line breaks and middle dots, which differ between titles and minutes."""
+
+    return re.sub(r"[^0-9A-Za-z가-힣]", "", text)
+
+
+def _spoken_terms(subject_terms: Iterable[str]) -> dict[str, str]:
+    """Add the reviewed one-word names of a subject, because speakers rarely use its title.
+
+    A search for "전세사기" also finds 전세사기특별법, but not the other way round. Each form
+    maps to its subject, so that two names of one law never count as two subjects.
+    """
+
+    return {
+        law_subject(form) or form: LEGAL_TERMINOLOGY.canonicalize(term)
+        for term in subject_terms
+        for form in LEGAL_TERMINOLOGY.surfaces(term)
+        if form == term or " " not in form
+    }
+
+
+def _concepts(terms: Iterable[str], spoken: Mapping[str, str]) -> set[str]:
     """Count 의대 and 의과대학 as one subject, not as two independent matches."""
 
-    return {LEGAL_TERMINOLOGY.canonicalize(term) for term in terms}
+    return {spoken.get(term) or LEGAL_TERMINOLOGY.canonicalize(term) for term in terms}
 
 
 def _title_matches(results: list[RelevanceResult]) -> dict[str, list[tuple[str, str]]]:

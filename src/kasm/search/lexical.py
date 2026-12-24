@@ -74,29 +74,7 @@ class LexicalSearch:
             return []
         if candidate_limit < 1:
             raise ValueError("candidate_limit must be positive")
-        filters = filters or SearchFilters()
-        clauses = ["speeches_fts MATCH ?"]
-        parameters: list[Any] = [fts_match_expression(terms)]
-        mapping = {
-            "assembly_term": "m.assembly_term = ?",
-            "speaker_role": "s.speaker_role = ?",
-            "organization": "s.organization = ?",
-            "meeting_type": "m.meeting_type = ?",
-            "date_from": "m.date >= ?",
-            "date_to": "m.date <= ?",
-        }
-        values = filters.as_dict()
-        for key, clause in mapping.items():
-            if key in values:
-                clauses.append(clause)
-                parameters.append(values[key])
-        if filters.committee is not None:
-            clauses.append("(m.committee_id = ? OR m.committee_name_ko LIKE ?)")
-            parameters.extend([filters.committee, f"%{filters.committee}%"])
-        if filters.speaker is not None:
-            clauses.append("s.speaker_name LIKE ?")
-            parameters.append(f"%{filters.speaker}%")
-        parameters.append(candidate_limit)
+        filter_clauses, filter_parameters = _filter_clauses(filters or SearchFilters())
         rows = self.connection.execute(
             f"""SELECT s.*, m.title AS meeting, m.committee_name_ko AS committee,
                        m.date, m.source_url AS official_source,
@@ -104,8 +82,65 @@ class LexicalSearch:
                 FROM speeches_fts
                 JOIN speeches s ON s.rowid = speeches_fts.rowid
                 JOIN meetings m ON m.id = s.meeting_id
-                WHERE {" AND ".join(clauses)}
+                WHERE {" AND ".join(("speeches_fts MATCH ?", *filter_clauses))}
                 ORDER BY bm25(speeches_fts), s.id LIMIT ?""",
-            parameters,
+            [fts_match_expression(terms), *filter_parameters, candidate_limit],
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def single_bill_agendas(self, filters: SearchFilters | None = None) -> list[tuple[str, str]]:
+        """Return each ``(meeting_id, agenda)`` that covers exactly one numbered bill.
+
+        Bills examined together share one agenda label, which cannot tell them apart.
+        """
+
+        clauses, parameters = _filter_clauses(filters or SearchFilters())
+        rows = self.connection.execute(
+            f"""SELECT DISTINCT s.meeting_id, s.agenda
+                FROM speeches s JOIN meetings m ON m.id = s.meeting_id
+                WHERE {" AND ".join((
+                    "s.agenda GLOB '[0-9]*'",
+                    "(s.agenda LIKE '%법률안%' OR s.agenda LIKE '%법안%')",
+                    *clauses,
+                ))}
+                ORDER BY m.date DESC, s.meeting_id, s.agenda""",
+            parameters,
+        ).fetchall()
+        return [(str(row[0]), str(row[1])) for row in rows]
+
+    def under_agenda(self, meeting_id: str, agenda: str, *, limit: int) -> list[dict[str, Any]]:
+        """Return the first *limit* speeches made under one agenda item, in order."""
+
+        rows = self.connection.execute(
+            """SELECT s.*, m.title AS meeting, m.committee_name_ko AS committee,
+                      m.date, m.source_url AS official_source, 0.0 AS lexical_score
+               FROM speeches s JOIN meetings m ON m.id = s.meeting_id
+               WHERE s.meeting_id = ? AND s.agenda = ? ORDER BY s.sequence LIMIT ?""",
+            (meeting_id, agenda, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def _filter_clauses(filters: SearchFilters) -> tuple[list[str], list[Any]]:
+    clauses: list[str] = []
+    parameters: list[Any] = []
+    mapping = {
+        "assembly_term": "m.assembly_term = ?",
+        "speaker_role": "s.speaker_role = ?",
+        "organization": "s.organization = ?",
+        "meeting_type": "m.meeting_type = ?",
+        "date_from": "m.date >= ?",
+        "date_to": "m.date <= ?",
+    }
+    values = filters.as_dict()
+    for key, clause in mapping.items():
+        if key in values:
+            clauses.append(clause)
+            parameters.append(values[key])
+    if filters.committee is not None:
+        clauses.append("(m.committee_id = ? OR m.committee_name_ko LIKE ?)")
+        parameters.extend([filters.committee, f"%{filters.committee}%"])
+    if filters.speaker is not None:
+        clauses.append("s.speaker_name LIKE ?")
+        parameters.append(f"%{filters.speaker}%")
+    return clauses, parameters
