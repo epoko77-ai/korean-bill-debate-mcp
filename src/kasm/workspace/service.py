@@ -263,6 +263,11 @@ def _restrict_exact_bill_evidence(research: dict[str, Any]) -> None:
         exact_threads.append(thread)
     allowed_meeting_ids = {str(thread.get("meeting_id") or "") for thread in exact_threads}
     raw_timeline = research.get("timeline")
+    if raw_timeline is None:
+        # A large answer states its timeline once, inside the brief.
+        brief = research.get("answer_brief")
+        processing = brief.get("processing") if isinstance(brief, dict) else None
+        raw_timeline = processing.get("timeline") if isinstance(processing, dict) else None
     timeline: list[Any] = raw_timeline if isinstance(raw_timeline, list) else []
     exact_timeline = [
         event

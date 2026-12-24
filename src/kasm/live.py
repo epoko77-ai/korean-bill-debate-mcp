@@ -29,6 +29,7 @@ from kasm.app import (
     infer_bill_title_query,
     infer_issue_committee,
     is_committee_name,
+    reviewed_terms,
 )
 from kasm.core.models import BillDocument
 from kasm.core.quality import issue_quality
@@ -1396,9 +1397,34 @@ class LiveAssemblyServices:
                     deadline_at=deadline_at,
                 )
                 api_calls += agenda_calls
-                rows.extend(
-                    _filter_meeting_rows_by_scope(agenda_rows, scope, effective_queried_months)
-                )
+                in_window = _filter_meeting_rows_by_scope(agenda_rows, scope, queried_months)
+                if not scope.get("explicit") and _lead_subject_missing(
+                    query, agenda_terms, in_window
+                ):
+                    # Nobody asked for the recent window; it is only the default. When it
+                    # does not name the subject, read the agenda titles of the whole term.
+                    term_start = official_assembly_term(term).date_from.strftime("%Y-%m")
+                    window_year = int(queried_months[0][:4])
+                    if int(term_start[:4]) < window_year:
+                        earlier_rows, agenda_calls = self._fetch_agenda_meetings(
+                            agenda_terms,
+                            months=[term_start, f"{window_year - 1}-12"],
+                            assembly_term=term,
+                            committee=committee,
+                            deadline_at=deadline_at,
+                        )
+                        api_calls += agenda_calls
+                        agenda_rows = [*agenda_rows, *earlier_rows]
+                    term_months = sorted(
+                        _month_span(term_start, _month_end_date(queried_months[-1]))
+                    )
+                    in_term = _filter_meeting_rows_by_scope(agenda_rows, scope, term_months)
+                    if not _lead_subject_missing(query, agenda_terms, in_term):
+                        in_window = in_term
+                        effective_queried_months = term_months
+                        scope.update(_temporal_window(term_months))
+                        scope["mode"] = "agenda_title_assembly_term"
+                rows.extend(in_window)
             # Without a single matching agenda title, fall back to reading every
             # meeting of the window: the topic may only appear in the discussion.
             agenda_matched = bool(rows)
@@ -1438,15 +1464,17 @@ class LiveAssemblyServices:
                     parameters=subcommittee_parameters,
                 )
                 api_calls += 1
-                rows.extend(subcommittee_rows)
+                # These rows carry no topic filter, so they keep the original window.
+                rows.extend(_filter_meeting_rows_by_scope(subcommittee_rows, scope, queried_months))
             else:
                 deadline_exceeded = True
         rows = _filter_meeting_rows_by_scope(rows, scope, effective_queried_months)
         candidates = distinct_minutes_rows(tuple(rows))
         focus_terms = scope.get("agenda_terms") or []
+        bound_words = LEGAL_TERMINOLOGY.bound_words(query)
         candidates.sort(
             key=lambda row: (
-                _agenda_focus(row, focus_terms),
+                *_agenda_focus(row, focus_terms, bound_words),
                 *_meeting_relevance(row, query, committee),
             ),
             reverse=True,
@@ -1666,16 +1694,12 @@ def _bill_queries(query: str) -> list[str]:
 def _reviewed_terms(query: str) -> list[str]:
     """Return vetted legislative vocabulary found in the question."""
 
-    try:
-        expansions = LEGAL_TERMINOLOGY.expand(query).expansions
-    except ValueError:
-        return []
     reviewed: list[str] = []
-    for expansion in expansions:
-        reviewed.append(expansion.term)
+    for term in reviewed_terms(query):
+        reviewed.append(term)
         # Official bill titles legitimately mix the Korean concept and its
         # common Latin-script alias (for example, "AI 바이오헬스").
-        if expansion.term == "인공지능":
+        if term == "인공지능":
             reviewed.append("AI")
     return reviewed
 
@@ -1698,8 +1722,30 @@ def _literal_topic_terms(query: str) -> list[str]:
         if len(forms) == 2 and not forms[0].endswith(("이", "가", "과", "로")):
             forms = forms[1:]
         terms.extend(forms)
+    bound = LEGAL_TERMINOLOGY.bound_words(query)
+    terms = [term for term in terms if term not in bound] or terms
     subjects = [term for term in terms if not is_policy_action(term)]
     return list(dict.fromkeys(subjects or terms))
+
+
+def _lead_subject_missing(
+    query: str, agenda_terms: Iterable[str], rows: Iterable[dict[str, Any]]
+) -> bool:
+    """Return whether no agenda row names the first subject word of the question."""
+
+    if extract_bill_numbers(query):
+        return False
+    searched = set(agenda_terms)
+    lead_forms = next(
+        (
+            forms
+            for term in _literal_topic_terms(query)
+            if searched.intersection(forms := LEGAL_TERMINOLOGY.surfaces(term))
+        ),
+        tuple(searched),
+    )
+    titles = [str(row.get("SUB_NAME") or "") for row in rows]
+    return not any(form in title for title in titles for form in lead_forms)
 
 
 def _unmatched_subject_terms(query: str, result: dict[str, Any]) -> list[str]:
@@ -1714,10 +1760,14 @@ def _unmatched_subject_terms(query: str, result: dict[str, Any]) -> list[str]:
         *(str(speech.get("text") or "") for speech in result.get("speeches", [])),
     ]
     joined = "\n".join(re.sub(r"\s+", "", text) for text in texts)
+    bound = LEGAL_TERMINOLOGY.bound_words(query)
     unmatched: list[str] = []
     for word in WORDS.findall(query):
         kept = _literal_topic_terms(word)
-        if kept and not is_policy_action(kept[-1]) and not any(term in joined for term in kept):
+        if not kept or is_policy_action(kept[-1]) or kept[-1] in bound:
+            continue
+        forms = (form for term in kept for form in LEGAL_TERMINOLOGY.surfaces(term))
+        if not any(re.sub(r"\s+", "", form) in joined for form in forms):
             unmatched.append(kept[-1])
     return list(dict.fromkeys(unmatched))
 
@@ -3461,16 +3511,19 @@ def _bill_external_id(row: dict[str, Any]) -> str | None:
     return values.get("billId", [None])[0]
 
 
-def _agenda_focus(row: dict[str, Any], agenda_terms: Iterable[str]) -> int:
+def _agenda_focus(
+    row: dict[str, Any], agenda_terms: Iterable[str], bound_words: Iterable[str] = ()
+) -> tuple[int, int]:
     """Prefer meetings that deliberated the topic over ones that merely listed it.
 
     A plenary-size agenda can carry one matching title among two hundred, while a
-    subcommittee or a public hearing spends the sitting on it.
+    subcommittee or a public hearing spends the sitting on it. An item that joins
+    several of the asked words ("의대 정원 증원") outranks any number that share one.
     """
 
     terms = tuple(agenda_terms)
     if not terms:
-        return 0
+        return (0, 0)
     matching = [
         line
         for line in str(row.get("agenda_text") or "").splitlines()
@@ -3479,7 +3532,15 @@ def _agenda_focus(row: dict[str, Any], agenda_terms: Iterable[str]) -> int:
     detailed = "소위" in str(_value(row, "COMM_NAME", "CMIT_NM", "SB_CMIT_NM") or "") or any(
         "공청회" in line and "의결" not in line for line in matching
     )
-    return min(len(matching), 3) + (2 if detailed else 0)
+    joined = max(
+        (
+            len({LEGAL_TERMINOLOGY.canonicalize(term) for term in terms if term in line})
+            + sum(word in line for word in bound_words)
+            for line in matching
+        ),
+        default=0,
+    )
+    return (joined, min(len(matching), 3) + (2 if detailed else 0))
 
 
 def _meeting_relevance(row: dict[str, Any], query: str, committee: str | None) -> tuple[int, str]:

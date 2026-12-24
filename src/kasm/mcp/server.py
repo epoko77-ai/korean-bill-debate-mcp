@@ -10,6 +10,10 @@ from kasm import __version__
 
 from .tools import KasmTools, ServiceContext
 
+# Claude Code moves a longer result into a file instead of showing it to the model.
+# The response budget caps an answer at 128 KiB, so this leaves room for every tool.
+_TOOL_META = {"anthropic/maxResultSizeChars": 200_000}
+
 
 def create_server(
     services: ServiceContext,
@@ -132,7 +136,9 @@ def create_server(
             if method.__name__ == "explore_issue"
             else read_annotations
         )
-        server.tool(annotations=annotations)(_offloaded_tool(method, limiter, anyio))
+        server.tool(annotations=annotations, meta=_TOOL_META)(
+            _offloaded_tool(method, limiter, anyio)
+        )
     if services.research is not None:
         research_methods: tuple[Callable[..., Any], ...] = (
             implementation.start_research,
@@ -156,7 +162,7 @@ def create_server(
                 if research_method.__name__ == "start_research"
                 else read_annotations
             )
-            server.tool(annotations=annotations)(
+            server.tool(annotations=annotations, meta=_TOOL_META)(
                 _offloaded_tool(research_method, limiter, anyio)
             )
     return server
@@ -165,12 +171,26 @@ def create_server(
 def _offloaded_tool(
     method: Callable[..., Any], limiter: Any, anyio_module: Any
 ) -> Callable[..., Any]:
-    """Keep a tool's public signature while running its blocking body off-loop."""
+    """Keep a tool's public signature while running its blocking body off-loop.
+
+    FastMCP would indent the text copy of the result, which makes it a third longer
+    than the structured copy for clients that read only the text.
+    """
+
+    from mcp.types import CallToolResult, TextContent
+    from pydantic_core import to_json, to_jsonable_python
 
     @wraps(method)
     async def invoke(*args: Any, **kwargs: Any) -> Any:
         call = partial(method, *args, **kwargs)
-        return await anyio_module.to_thread.run_sync(call, limiter=limiter)
+        result = await anyio_module.to_thread.run_sync(call, limiter=limiter)
+        if not isinstance(result, dict):
+            return result
+        structured = to_jsonable_python(result, fallback=str)
+        return CallToolResult(
+            content=[TextContent(type="text", text=to_json(structured).decode())],
+            structuredContent=structured,
+        )
 
     return invoke
 

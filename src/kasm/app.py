@@ -29,6 +29,7 @@ from kasm.search.filters import SearchFilters
 from kasm.search.hybrid import HybridSearch
 from kasm.search.lexical import WORDS, LexicalSearch, fts_match_expression, query_terms
 from kasm.search.semantic import SemanticSearch
+from kasm.search.terminology import LEGAL_TERMINOLOGY
 from kasm.storage.database import Database
 from kasm.storage.repositories import (
     BillDocumentRepository,
@@ -160,6 +161,14 @@ _TOPIC_KIND_WEIGHTS = {
     "related_issue": 0.4,
 }
 _ACTION_WEIGHT = 0.2
+_ASKS_OFFICIALS = re.compile(r"(?:정부|장관|차관|부처)(?:의|측)?\s*(?:답변|입장|의견|설명|해명)")
+_ANSWERING_SPEAKER = re.compile(
+    r"^\s*(?:증인|정부위원)|총리|장관|차관|처장|청장|실장|국장|과장|정책관|심의관"
+)
+_PROCEDURAL_REMARK = re.compile(
+    r"상정합니다|상정하겠습니다|개회하겠습니다|개의하겠습니다|가결되었음을선포|산회를선포"
+    r"|정회를선포|정회하겠습니다|이의없으시|선서,?본인은"
+)
 _LAW_NAME = re.compile(r"^.+?(?:법률|법)(?=\s|안|$)")
 _BILL_INVENTORY_LIMIT = 50
 _SPEECH_INVENTORY_LIMIT = 50
@@ -357,7 +366,9 @@ class LocalServices:
                 else []
             )
         exact_rows = self._bills_by_number(extract_bill_numbers(normalized_query))
-        terms = query_terms(query)
+        bound = LEGAL_TERMINOLOGY.bound_words(query)
+        terms = [term for term in query_terms(query) if term not in bound] or query_terms(query)
+        title_terms = [*terms, *reviewed_terms(query)]
         clauses = ["bills_fts MATCH ?"]
         parameters: list[Any] = [fts_match_expression(terms)]
         if filters.get("assembly_term") is not None:
@@ -387,7 +398,7 @@ class LocalServices:
                 for row in (
                     *exact_rows,
                     *(dict(row) for row in rows),
-                    *self._bills_by_title_part(terms, clauses[1:], parameters[1:]),
+                    *self._bills_by_title_part(title_terms, clauses[1:], parameters[1:]),
                 )
             }.values()
         )
@@ -498,8 +509,9 @@ class LocalServices:
         subject_terms = _subject_terms(
             query, self._bills_by_number(extract_bill_numbers(query))
         )
+        spoken_terms = _spoken_terms(subject_terms)
         all_speeches = self.search(
-            " ".join(subject_terms) if subject_terms and self.hybrid is None else query,
+            " ".join(spoken_terms) if spoken_terms and self.hybrid is None else query,
             limit=max(1, speech_cache_total),
             include_context=False,
             committee=inferred_committee,
@@ -509,21 +521,33 @@ class LocalServices:
         )
         ranked_speeches = list(all_speeches)
         if self.hybrid is None:
-            content_terms = set(query_terms(" ".join(subject_terms)))
-            required = min(2, len(content_terms))
+            content_terms = set(query_terms(" ".join(spoken_terms)))
+            required = min(2, len(_concepts(content_terms)))
             focused = [
                 item
                 for item in ranked_speeches
-                if len(content_terms.intersection(item["matched_terms"])) >= required
+                if len(_concepts(content_terms.intersection(item["matched_terms"]))) >= required
             ]
             if focused:
                 ranked_speeches = focused
             # A speech that shares only "강화" or "반대" is no evidence on the subject.
-            subjects = {term for term in content_terms if not is_policy_action(term)}
+            bound = LEGAL_TERMINOLOGY.bound_words(query)
+            subjects = {
+                term
+                for term in content_terms
+                if not is_policy_action(term) and term not in bound
+            }
             if subjects:
                 ranked_speeches = [
                     item for item in ranked_speeches if subjects.intersection(item["matched_terms"])
                 ]
+            asks_officials = _ASKS_OFFICIALS.search(query) is not None
+            ranked_speeches.sort(
+                key=lambda item: (
+                    asks_officials and not _is_answering_official(item),
+                    _is_procedural(str(item.get("text") or "")),
+                )
+            )
         speeches = [self._with_adjacent_context(item) for item in ranked_speeches[:limit]]
         speech_inventory = [self._speech_inventory_item(item) for item in all_speeches]
 
@@ -1022,6 +1046,48 @@ def _subject_terms(query: str, exact_bills: list[dict[str, Any]]) -> list[str]:
             continue
         subjects.append(forms[-1])
     return list(dict.fromkeys(subjects))
+
+
+def reviewed_terms(query: str) -> list[str]:
+    """Return the official wording of every reviewed concept named in *query*."""
+
+    try:
+        expansions = LEGAL_TERMINOLOGY.expand(query).expansions
+    except ValueError:
+        return []
+    return [expansion.term for expansion in expansions]
+
+
+def _is_answering_official(speech: dict[str, Any]) -> bool:
+    """Return whether the speaker was there to answer: an official or a sworn witness."""
+
+    speaker = f"{speech.get('speaker_role') or ''} {speech.get('speaker') or ''}"
+    return _ANSWERING_SPEAKER.search(speaker) is not None
+
+
+def _is_procedural(text: str) -> bool:
+    """Return whether a short remark only moves the sitting along or swears someone in."""
+
+    return len(text) <= 600 and _PROCEDURAL_REMARK.search(re.sub(r"\s+", "", text)) is not None
+
+
+def _spoken_terms(subject_terms: Iterable[str]) -> list[str]:
+    """Add the reviewed one-word names of a subject, because speakers rarely use its title."""
+
+    return list(
+        dict.fromkeys(
+            form
+            for term in subject_terms
+            for form in LEGAL_TERMINOLOGY.surfaces(term)
+            if form == term or " " not in form
+        )
+    )
+
+
+def _concepts(terms: Iterable[str]) -> set[str]:
+    """Count 의대 and 의과대학 as one subject, not as two independent matches."""
+
+    return {LEGAL_TERMINOLOGY.canonicalize(term) for term in terms}
 
 
 def _title_matches(results: list[RelevanceResult]) -> dict[str, list[tuple[str, str]]]:

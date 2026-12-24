@@ -23,6 +23,8 @@ from kasm.core.answer_brief import (
 MAX_BOUNDED_RESPONSE_BYTES = 128 * 1024
 
 _METADATA_RESERVE_BYTES = 12 * 1024
+_COMFORTABLE_BYTES = 48 * 1024
+_CHECKLIST_PREVIEW_BYTES = 96 * 1024
 _GENERIC_STRING_BYTES = 2 * 1024
 _GENERIC_LIST_ITEMS = 64
 _GENERIC_MAPPING_ITEMS = 64
@@ -272,6 +274,15 @@ def enforce_bounded_response_budget(
     reserve_divisor = 8 if max_bytes < MAX_BOUNDED_RESPONSE_BYTES else 4
     reserve = min(_METADATA_RESERVE_BYTES, max(256, max_bytes // reserve_divisor))
     content_target = max(2, max_bytes - reserve)
+    # The candidate lists only index what the brief already covers. They may use spare
+    # room in a short answer but must not fill a long one up to the ceiling.
+    _trim_candidate_inventory(payload, audit, min(content_target, _COMFORTABLE_BYTES))
+    brief = payload.get("answer_brief")
+    if _size(payload) > min(content_target, _CHECKLIST_PREVIEW_BYTES) and isinstance(brief, dict):
+        # The checklist repeats excerpts of the cited evidence, so it shrinks to
+        # evidence IDs in a long answer and before any bill or speech is dropped.
+        brief["transport_compact_mandatory_coverage"] = True
+        reconcile_answer_brief(brief)
     _reduce_known_sections(payload, audit, content_target)
     _drop_optional_top_level(payload, audit, content_target)
     if _size(payload) > content_target:
@@ -1072,7 +1083,9 @@ def _bound_record_strings(record: dict[str, Any], path: str, audit: _BudgetAudit
             audit.mark_text(f"{path}.{name}", value, compact)
 
 
-def _reduce_known_sections(payload: dict[str, Any], audit: _BudgetAudit, target: int) -> None:
+def _trim_candidate_inventory(payload: dict[str, Any], audit: _BudgetAudit, target: int) -> None:
+    """Halve the internal candidate lists until the payload fits *target*."""
+
     scope_value = payload.get("scope_inventory")
     scope = scope_value if isinstance(scope_value, dict) else {}
     inventory_paths = (
@@ -1101,6 +1114,9 @@ def _reduce_known_sections(payload: dict[str, Any], audit: _BudgetAudit, target:
         if not changed:
             break
 
+
+def _reduce_known_sections(payload: dict[str, Any], audit: _BudgetAudit, target: int) -> None:
+    _trim_candidate_inventory(payload, audit, target)
     for name, limit in (
         ("links", 50),
         ("discussion_threads", 8),
@@ -1109,26 +1125,26 @@ def _reduce_known_sections(payload: dict[str, Any], audit: _BudgetAudit, target:
     ):
         _trim_list(payload, name, limit, audit)
 
-    while _size(payload) > target:
-        changed = False
-        for name, minimum in (
-            ("discussion_threads", 1),
-            ("speeches", 1),
-            ("links", 0),
-            ("bills", 1),
-            ("timeline", 0),
-        ):
-            values = payload.get(name)
-            if not isinstance(values, list) or len(values) <= minimum:
-                continue
-            observed = audit.observed_count(name, len(values))
-            values.pop()
-            audit.mark_count(name, observed=observed, returned=len(values))
-            changed = True
-            if _size(payload) <= target:
+    # Speeches and threads repeat evidence that the brief cites. Bills do not, so
+    # they are given up last.
+    for group in (
+        (("discussion_threads", 1), ("speeches", 1), ("links", 0), ("timeline", 0)),
+        (("bills", 1),),
+    ):
+        while _size(payload) > target:
+            changed = False
+            for name, minimum in group:
+                values = payload.get(name)
+                if not isinstance(values, list) or len(values) <= minimum:
+                    continue
+                observed = audit.observed_count(name, len(values))
+                values.pop()
+                audit.mark_count(name, observed=observed, returned=len(values))
+                changed = True
+                if _size(payload) <= target:
+                    break
+            if not changed:
                 break
-        if not changed:
-            break
 
     if _size(payload) <= target:
         return

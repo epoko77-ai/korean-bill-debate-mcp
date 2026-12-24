@@ -124,6 +124,7 @@ _GENERIC_TERMS: Final = frozenset(
         "상임위원회",
         "전체회의",
         "정부",
+        "개정안",
         "답변",
         # Any speech contains these, so none of them can stand in for a subject.
         "검토",
@@ -162,6 +163,7 @@ _POLICY_ACTIONS: Final = frozenset(
         "방지",
         "신설",
         "완화",
+        "유예",
         "의무화",
         "인상",
         "인하",
@@ -1029,7 +1031,8 @@ def _literal_issue_terms(
     # The public query contract is already bounded to 500 characters.  Do not
     # silently discard later user concepts: partition planning either carries
     # every term or rejects an over-complex plan explicitly.
-    return _distinct((*phrases, *tokens))
+    bound = LEGAL_TERMINOLOGY.bound_words(query)
+    return _distinct((*phrases, *(token for token in tokens if token not in bound)))
 
 
 def _strip_particle(value: str) -> str:

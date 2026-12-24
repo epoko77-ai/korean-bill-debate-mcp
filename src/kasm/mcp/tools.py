@@ -17,6 +17,7 @@ from typing import Any, Protocol, cast
 from kasm.core.answer_brief import build_answer_brief, build_synthesis_completion_check
 from kasm.core.quality import issue_quality
 from kasm.core.response_budget import enforce_bounded_response_budget
+from kasm.core.transport_projection import compact_answer_transport
 from kasm.research.request_scope import (
     ResearchExecutionMode,
     decide_research_route,
@@ -1230,6 +1231,7 @@ class KasmTools:
         _order_answer_first(payload)
         if self.enforce_transport_budget:
             _project_duplicate_evidence_for_answer_transport(payload)
+            compact_answer_transport(payload)
             # Quality describes the full checked retrieval.  The transport
             # budget separately records which arrays were shortened; do not
             # recompute retrieval quality from an already truncated envelope
