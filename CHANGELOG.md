@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Find candidate meetings through the official agenda-title filter (`SUB_NAME`) instead of reading
+  every agenda item of every committee. The full scan remains the fallback when no agenda title
+  names the topic, and an agenda-title selection is never reported as a complete scope.
+- Rank meetings that deliberated a topic (subcommittees, hearings, several matching agenda items)
+  above long agendas that only list it, and rank bills by how rare the matched title word is.
+- Let the official row count decide which literal words are too broad to page through.
+- Disclose subject words that no selected bill or speech contains as a `subject_term_unmatched` gap.
+
+### Fixed
+
+- Agenda text extracted from minutes no longer overwrites official bill metadata. A first request
+  could lose proposer and dates and return the minutes PDF as the bill URL.
+- "2026년에 발의된", "최근 발의된" and party names are no longer taken for a proposer's name, which
+  rejected every bill.
+- A bill number written inside a sentence always reaches the selected bills.
+- Speech and bill search match Korean words with endings or compounds attached ("노동을", "노동자",
+  "배달플랫폼"); speech evidence is matched on the subject and not on words such as "정도" or "문제".
+- Standing committees missing from the registry, including 교육위원회, are recognised by name.
+
 ## [1.1.2] - 2026-07-20
 
 ### Added

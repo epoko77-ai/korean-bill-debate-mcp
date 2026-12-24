@@ -51,7 +51,7 @@ _DIGIT = re.compile(r"\d")
 DEFAULT_MINIMUM_SCORE: Final = 10
 
 # A match on these words describes the requested output, not the subject being
-# investigated.  Korean particles are handled by ``_is_generic_term`` below.
+# investigated.  Korean particles are handled by ``is_generic_term`` below.
 _GENERIC_TERMS: Final = frozenset(
     {
         "관련",
@@ -117,9 +117,25 @@ _GENERIC_TERMS: Final = frozenset(
         "논의",
         "검토보고서",
         "전문위원",
+        "소위",
         "소위원회",
+        "본회의",
+        "상임위",
+        "상임위원회",
+        "전체회의",
         "정부",
         "답변",
+        # Any speech contains these, so none of them can stand in for a subject.
+        "검토",
+        "문제",
+        "실제",
+        "역할",
+        "의견",
+        "이후",
+        "입장",
+        "제도",
+        "하는",
+        "해야",
         "bill",
         "bills",
         "current",
@@ -131,6 +147,34 @@ _GENERIC_TERMS: Final = frozenset(
         "report",
         "reports",
         "status",
+    }
+)
+_POLICY_ACTIONS: Final = frozenset(
+    {
+        "강화",
+        "개정",
+        "개편",
+        "개혁",
+        "규제",
+        "금지",
+        "도입",
+        "반대",
+        "방지",
+        "신설",
+        "완화",
+        "의무화",
+        "인상",
+        "인하",
+        "제한",
+        "제정",
+        "증원",
+        "찬성",
+        "처벌",
+        "촉진",
+        "축소",
+        "폐지",
+        "확대",
+        "활성화",
     }
 )
 _KOREAN_PARTICLES: Final = (
@@ -212,7 +256,13 @@ _DISPLAY_REPRESENTATIVE: Final = re.compile(
     r"^\s*(?P<name>[가-힣]{2,5})\s*의원(?:\s*등\s*\d+\s*인)?\s*$"
 )
 _PROPOSER_INSTRUCTION_TERM: Final = re.compile(
-    r"^(?:대표|공동)?발의(?:자|자가|자는|자의|자로|한|한.*|했.*)?$"
+    r"^(?:대표|공동)?발의(?:자|자가|자는|자의|자로|한|한.*|된.*|했.*)?$"
+)
+# Question and instruction wording. "정리해고" is a subject, "정리해줘" is not.
+_REQUEST_WORDING: Final = re.compile(
+    r"^(?:(?:무엇|무슨|어디|어떤|어떻|언제|누가|누구|얼마|왔).*"
+    r"|(?:정리|요약|설명|비교|분석)(?:해(?!고).*|하.*|한.*|할.*|된.*|을|를)?"
+    r"|(?:중요|주요)(?:도|한|하)?.?|영향|정도|최신|처리상태|처리현황|진행상황)$"
 )
 _COMMITTEE_FIELDS: Final = (
     "committee",
@@ -934,7 +984,7 @@ def _best_source(term: str, texts: _CandidateText, weights: Mapping[str, int]) -
 
 def _meaningful_terms(values: Iterable[str]) -> tuple[str, ...]:
     normalized = (_normalize_term(value) for value in values)
-    return _distinct(term for term in normalized if term and not _is_generic_term(term))
+    return _distinct(term for term in normalized if term and not is_generic_term(term))
 
 
 def _literal_issue_terms(
@@ -955,7 +1005,7 @@ def _literal_issue_terms(
     tokens: list[str] = []
     for raw in _QUERY_WORD.findall(query):
         raw_key = _match_key(raw.casefold())
-        if _is_generic_term(raw_key):
+        if is_generic_term(raw_key):
             continue
         token = _strip_particle(raw.casefold())
         key = _match_key(_normalize_text(token))
@@ -964,7 +1014,7 @@ def _literal_issue_terms(
             or not _HANGUL.search(token)
             or _DIGIT.search(token)
             or key in excluded_keys
-            or _is_generic_term(key)
+            or is_generic_term(key)
         ):
             continue
         if key not in tokens:
@@ -1012,13 +1062,26 @@ def _nonoverlapping_related(related: Sequence[str], exact: Sequence[str]) -> tup
     )
 
 
-def _is_generic_term(term: str) -> bool:
+def is_policy_action(term: str) -> bool:
+    """Return whether *term* says what a bill does rather than what it is about.
+
+    "상속세 개편" is a question about 상속세; many unrelated bills also 개편 something.
+    """
+
+    return term in _POLICY_ACTIONS
+
+
+def is_generic_term(term: str) -> bool:
+    """Return whether *term* describes the requested output instead of its subject."""
+
     if term in _GENERIC_TERMS or term.isdigit() or _PROPOSER_INSTRUCTION_TERM.fullmatch(term):
+        return True
+    if _REQUEST_WORDING.fullmatch(term):
         return True
     for particle in _KOREAN_PARTICLES:
         if term.endswith(particle) and len(term) > len(particle):
             stem = term[: -len(particle)]
-            if stem in _GENERIC_TERMS:
+            if stem in _GENERIC_TERMS or _REQUEST_WORDING.fullmatch(stem):
                 return True
     return False
 
@@ -1060,6 +1123,8 @@ __all__ = [
     "RelevanceResult",
     "evaluate_candidate",
     "infer_bill_date_basis",
+    "is_generic_term",
+    "is_policy_action",
     "rank_candidates",
     "rank_relevance_results",
 ]

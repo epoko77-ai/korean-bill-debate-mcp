@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
+import re
+from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -13,16 +16,18 @@ from kasm.core.quality import issue_quality
 from kasm.core.relations import infer_question_answer_relations
 from kasm.indexing.embeddings import HashEmbeddingProvider, SentenceTransformersProvider
 from kasm.indexing.vector import ExactVectorIndex, FaissVectorIndex
-from kasm.mcp.tools import ServiceContext
+from kasm.mcp.tools import ServiceContext, extract_bill_numbers
 from kasm.research.relevance import (
     BillDateBasis,
     RelevanceCriteria,
     RelevanceResult,
     evaluate_candidate,
+    is_generic_term,
+    is_policy_action,
 )
 from kasm.search.filters import SearchFilters
 from kasm.search.hybrid import HybridSearch
-from kasm.search.lexical import LexicalSearch, query_terms
+from kasm.search.lexical import WORDS, LexicalSearch, fts_match_expression, query_terms
 from kasm.search.semantic import SemanticSearch
 from kasm.storage.database import Database
 from kasm.storage.repositories import (
@@ -112,7 +117,27 @@ _COMMITTEE_TOPIC_HINTS = (
     ),
 )
 
-_COMMITTEE_NAMES = tuple(committee for committee, _hints in _COMMITTEE_TOPIC_HINTS)
+# Committees recognised by name only; they have no unambiguous topic phrases above.
+_NAMED_COMMITTEES = (
+    "교육위원회",
+    "국방위원회",
+    "국토교통위원회",
+    "기획재정위원회",
+    "문화체육관광위원회",
+    "보건복지위원회",
+    "성평등가족위원회",
+    "여성가족위원회",
+    "예산결산특별위원회",
+    "외교통일위원회",
+    "재정경제기획위원회",
+    "행정안전위원회",
+    "환경노동위원회",
+)
+_COMMITTEE_NAMES = tuple(
+    dict.fromkeys(
+        (*(committee for committee, _hints in _COMMITTEE_TOPIC_HINTS), *_NAMED_COMMITTEES)
+    )
+)
 
 _BILL_TITLE_HINTS = (
     (
@@ -127,17 +152,33 @@ _BILL_TITLE_HINTS = (
     (("보완수사", "수사권", "중수청", "공소청", "검사 직접수사"), "형사소송법"),
     (("주택임대차", "임대차보호"), "주택임대차보호법"),
 )
+# A reviewed neighbour concept supports a match but never equals the user's own word.
+_TOPIC_KIND_WEIGHTS = {
+    "statute": 1.0,
+    "issue": 1.0,
+    "related_statute": 0.4,
+    "related_issue": 0.4,
+}
+_ACTION_WEIGHT = 0.2
+_LAW_NAME = re.compile(r"^.+?(?:법률|법)(?=\s|안|$)")
 _BILL_INVENTORY_LIMIT = 50
 _SPEECH_INVENTORY_LIMIT = 50
 _LINK_INVENTORY_LIMIT = 100
 
 
+def is_committee_name(term: str) -> bool:
+    """Return whether *term* names a standing committee, which scopes a topic but is not one."""
+
+    return term in _COMMITTEE_NAMES
+
+
 def infer_issue_committee(query: str) -> str | None:
     """Infer a committee only for high-signal institutional topic phrases."""
     folded = query.casefold()
-    for committee in _COMMITTEE_NAMES:
-        if committee.casefold() in folded:
-            return committee
+    # "기후에너지환경노동위원회" contains "환경노동위원회": the longest name wins.
+    named = [committee for committee in _COMMITTEE_NAMES if committee.casefold() in folded]
+    if named:
+        return max(named, key=len)
     for committee, hints in _COMMITTEE_TOPIC_HINTS:
         if any(hint.casefold() in folded for hint in hints):
             return committee
@@ -315,9 +356,10 @@ class LocalServices:
                 if row
                 else []
             )
+        exact_rows = self._bills_by_number(extract_bill_numbers(normalized_query))
         terms = query_terms(query)
         clauses = ["bills_fts MATCH ?"]
-        parameters: list[Any] = [" OR ".join(f'"{term}"' for term in terms)]
+        parameters: list[Any] = [fts_match_expression(terms)]
         if filters.get("assembly_term") is not None:
             clauses.append("b.assembly_term = ?")
             parameters.append(filters["assembly_term"])
@@ -336,9 +378,21 @@ class LocalServices:
                 LIMIT ?""",
             parameters,
         ).fetchall()
-        results = [dict(row) for row in rows]
+        # A bill number written inside a sentence is an identity, not a keyword:
+        # it outranks lexical hits and any committee inferred from the wording.
+        # Compound titles ("배달플랫폼") follow, because no token starts with the term.
+        results = list(
+            {
+                row["id"]: row
+                for row in (
+                    *exact_rows,
+                    *(dict(row) for row in rows),
+                    *self._bills_by_title_part(terms, clauses[1:], parameters[1:]),
+                )
+            }.values()
+        )
         document_clauses = ["bill_documents_fts MATCH ?"]
-        document_parameters: list[Any] = [" OR ".join(f'"{term}"' for term in terms)]
+        document_parameters: list[Any] = [fts_match_expression(terms)]
         if filters.get("assembly_term") is not None:
             document_clauses.append("b.assembly_term = ?")
             document_parameters.append(filters["assembly_term"])
@@ -372,6 +426,40 @@ class LocalServices:
             )
             for row in results[:limit]
         ]
+
+    def _bills_by_number(self, bill_numbers: list[str]) -> list[dict[str, Any]]:
+        rows = (
+            self.database.connection.execute(
+                "SELECT * FROM bills WHERE bill_no = ?", (bill_no,)
+            ).fetchone()
+            for bill_no in bill_numbers
+        )
+        return [dict(row) for row in rows if row is not None]
+
+    def _bills_by_title_part(
+        self, terms: list[str], clauses: list[str], parameters: list[Any]
+    ) -> list[dict[str, Any]]:
+        """Return bills whose title contains a topic term, under the caller's filters and limit."""
+
+        parts = [term for term in terms if len(term) > 1 and not is_generic_term(term.casefold())]
+        if not parts:
+            return []
+        title = " OR ".join("instr(b.name, ?) > 0" for _part in parts)
+        rows = self.database.connection.execute(
+            f"""SELECT b.* FROM bills b WHERE {" AND ".join((f"({title})", *clauses))}
+                ORDER BY b.proposed_at DESC, b.bill_no LIMIT ?""",
+            [*parts, *parameters],
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _title_frequency(self, terms: Iterable[str]) -> dict[str, int]:
+        """Count cached bill titles per term, ignoring the spacing of either side."""
+
+        count = "SELECT count(*) FROM bills WHERE instr(replace(name, ' ', ''), ?) > 0"
+        return {
+            term: int(self.database.connection.execute(count, (term,)).fetchone()[0])
+            for term in terms
+        }
 
     def get_bill_status(self, bill_id_or_no: str) -> dict[str, Any] | None:
         row = self.database.connection.execute(
@@ -407,8 +495,11 @@ class LocalServices:
         limit = max(1, int(limit))
         inferred_committee = committee or infer_issue_committee(query)
         speech_cache_total = self._table_count("speeches")
+        subject_terms = _subject_terms(
+            query, self._bills_by_number(extract_bill_numbers(query))
+        )
         all_speeches = self.search(
-            query,
+            " ".join(subject_terms) if subject_terms and self.hybrid is None else query,
             limit=max(1, speech_cache_total),
             include_context=False,
             committee=inferred_committee,
@@ -418,27 +509,7 @@ class LocalServices:
         )
         ranked_speeches = list(all_speeches)
         if self.hybrid is None:
-            stopwords = {
-                "대한",
-                "관련",
-                "논의",
-                "의견",
-                "의원",
-                "정부",
-                "답변",
-                "입장",
-                "문제",
-                "대책",
-                "검토",
-                "역할",
-                "법안",
-                "제도",
-                "실제",
-                "이후",
-                "하는",
-                "해야",
-            }
-            content_terms = {term for term in query_terms(query) if term not in stopwords}
+            content_terms = set(query_terms(" ".join(subject_terms)))
             required = min(2, len(content_terms))
             focused = [
                 item
@@ -447,6 +518,12 @@ class LocalServices:
             ]
             if focused:
                 ranked_speeches = focused
+            # A speech that shares only "강화" or "반대" is no evidence on the subject.
+            subjects = {term for term in content_terms if not is_policy_action(term)}
+            if subjects:
+                ranked_speeches = [
+                    item for item in ranked_speeches if subjects.intersection(item["matched_terms"])
+                ]
         speeches = [self._with_adjacent_context(item) for item in ranked_speeches[:limit]]
         speech_inventory = [self._speech_inventory_item(item) for item in all_speeches]
 
@@ -688,9 +765,24 @@ class LocalServices:
                 if _bill_relevance_tier(result, canonical_terms, criteria) == best_tier
             ]
 
+        title_matches = _title_matches([result for _candidate, result in accepted])
+        # Once a bill names the subject, sharing only "강화" or "처벌" is no match.
+        on_subject = {
+            candidate_id
+            for candidate_id, found in title_matches.items()
+            if any(not is_policy_action(term) for _kind, term in found)
+        }
+        if on_subject:
+            accepted = [item for item in accepted if item[1].candidate_id in on_subject]
+        specificity = _topic_specificity(
+            title_matches,
+            self._title_frequency({term for found in title_matches.values() for _, term in found}),
+            total=self._table_count("bills"),
+        )
         accepted.sort(
             key=lambda item: (
                 _bill_relevance_tier(item[1], canonical_terms, criteria),
+                -specificity[item[1].candidate_id],
                 -item[1].score,
                 -_bill_proposed_ordinal(item[0].get("proposed_at")),
                 str(item[0].get("bill_no") or ""),
@@ -907,6 +999,69 @@ class LocalServices:
             else []
         )
         return row
+
+
+def _subject_terms(query: str, exact_bills: list[dict[str, Any]]) -> list[str]:
+    """Return what the question is about, without dates or request wording.
+
+    Speeches cite a law by name, so a bill number stands for the title of its bill.
+    """
+
+    if exact_bills:
+        names = [str(bill["name"]) for bill in exact_bills]
+        laws = [match.group() if (match := _LAW_NAME.match(name)) else name for name in names]
+        return list(dict.fromkeys((*laws, *(str(bill["bill_no"]) for bill in exact_bills))))
+    subjects: list[str] = []
+    for word in WORDS.findall(query):
+        forms = query_terms(word)
+        if (
+            word[0].isdigit()
+            or is_committee_name(forms[-1])
+            or any(is_generic_term(form.casefold()) for form in forms)
+        ):
+            continue
+        subjects.append(forms[-1])
+    return list(dict.fromkeys(subjects))
+
+
+def _title_matches(results: list[RelevanceResult]) -> dict[str, list[tuple[str, str]]]:
+    """Return the ``(kind, term)`` pairs that each bill matched in its own title."""
+
+    return {
+        result.candidate_id: [
+            (kind, term)
+            for reason in result.match_reasons
+            if reason.endswith(("@title", "@agenda"))
+            for kind, _separator, term in (reason.rpartition("@")[0].partition(":"),)
+            if kind in _TOPIC_KIND_WEIGHTS
+        ]
+        for result in results
+    }
+
+
+def _topic_specificity(
+    matches: dict[str, list[tuple[str, str]]],
+    frequency: dict[str, int],
+    *,
+    total: int,
+) -> dict[str, float]:
+    """Weigh each title match by how few bill titles carry the matched word.
+
+    Counting matches alone ties "규제+기업" with "플랫폼+규제" for a platform question.
+    """
+
+    return {
+        candidate_id: round(
+            sum(
+                _TOPIC_KIND_WEIGHTS[kind]
+                * (_ACTION_WEIGHT if is_policy_action(term) else 1.0)
+                * math.log(1 + total / max(1, frequency.get(term, 0)))
+                for kind, term in found
+            ),
+            6,
+        )
+        for candidate_id, found in matches.items()
+    }
 
 
 def _bill_relevance_tier(

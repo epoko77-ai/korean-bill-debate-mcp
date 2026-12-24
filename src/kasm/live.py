@@ -24,7 +24,12 @@ from kasm.adapters.korea.ingestion import meeting_from_open_assembly_row
 from kasm.adapters.korea.parser import PARSER_VERSION
 from kasm.adapters.korea.pipeline import OpenAssemblyPipeline, distinct_minutes_rows
 from kasm.adapters.korea.sources import DATASET_BY_SOURCE, MeetingSource, classify_meeting
-from kasm.app import LocalServices, infer_bill_title_query, infer_issue_committee
+from kasm.app import (
+    LocalServices,
+    infer_bill_title_query,
+    infer_issue_committee,
+    is_committee_name,
+)
 from kasm.core.models import BillDocument
 from kasm.core.quality import issue_quality
 from kasm.mcp.tools import ServiceContext, extract_bill_numbers
@@ -34,8 +39,9 @@ from kasm.research.assembly_terms import (
 from kasm.research.assembly_terms import (
     assembly_terms_intersecting,
 )
+from kasm.research.relevance import is_generic_term, is_policy_action
 from kasm.research.request_scope import requested_stages
-from kasm.search.lexical import query_terms
+from kasm.search.lexical import WORDS, query_terms
 from kasm.search.measure_aliases import MeasureAliasHint, resolve_measure_alias
 from kasm.search.terminology import LEGAL_TERMINOLOGY
 from kasm.storage.database import Database
@@ -48,7 +54,11 @@ _ENGLISH_PROPOSAL_YEAR = re.compile(
     r"\b(?:proposed|introduced)\s+in\s+(?P<year>(?:19|20)\d{2})\b",
     re.IGNORECASE,
 )
-_NUMBERED_SCOPE_TERM = re.compile(r"^\d+(?:년|월|일|개|건|대|차)?$")
+_NUMBERED_SCOPE_TERM = re.compile(
+    r"^제?\d+(?:년도?|월|일|개|건|대|차|번|호|명)?(?:에서|부터|까지|에|의|은|는|을|를|이|가|도)?$"
+)
+_LITERAL_BILL_ROW_LIMIT = 100
+_AGENDA_TERM_LIMIT = 4
 _HISTORY_TERMS = ("과거부터", "처음부터", "현재까지", "지금까지", "전체 경과", "시계열")
 _STOPWORDS = {
     "내용",
@@ -82,15 +92,10 @@ _STOPWORDS = {
     "알려줘",
 }
 _INSTRUCTION_PREFIXES = (
-    "정리",
-    "요약",
-    "설명",
     "알려",
     "보여",
     "확인",
     "찾아",
-    "발의",
-    "중요",
 )
 _BOUNDED_PROPOSAL_DISCOVERY_LIMIT = 50
 _TARGETED_MINUTES_LIMIT = 6
@@ -153,6 +158,7 @@ class LiveAssemblyServices:
         self.last_refresh: dict[str, Any] = {}
         self._latest_bill_inventory: list[dict[str, Any]] = []
         self._latest_meeting_inventory: list[dict[str, Any]] = []
+        self._broad_bill_terms: list[str] = []
 
     def search_bills(self, query: str, **filters: Any) -> list[dict[str, Any]]:
         term = self._selected_assembly_term(query, filters)
@@ -356,6 +362,8 @@ class LiveAssemblyServices:
             [bill for bill in result.get("bills", []) if isinstance(bill, dict)]
         )
         self._merge_selected_bill_inventory(result["bills"])
+        if measure_hint is None and not extract_bill_numbers(query):
+            self.last_refresh["unmatched_subject_terms"] = _unmatched_subject_terms(query, result)
         result["data_mode"] = "live_open_assembly_with_local_cache"
         result["live_checked_at"] = self._now().isoformat()
         result["cache_database"] = str(self.database.path)
@@ -396,9 +404,10 @@ class LiveAssemblyServices:
                 "temporal_scope": pagination["temporal_scope"],
                 "note": (
                     "bill_candidates와 meeting_candidates는 이번 공식 API 조회에서 확인한 "
-                    "전체 후보 지도입니다. speech_candidates와 links는 현재까지 내려받은 "
-                    "회의록 캐시의 전건 지도입니다. selected_for_synthesis는 핵심 원문이며 "
-                    "어느 지도 전체와도 같은 뜻이 아닙니다."
+                    "후보 지도입니다. completion_scope가 agenda_title_matches이면 안건명에 "
+                    "주제어가 있는 회의만 담겨 있습니다. speech_candidates와 links는 현재까지 "
+                    "내려받은 회의록 캐시의 전건 지도입니다. selected_for_synthesis는 핵심 "
+                    "원문이며 어느 지도 전체와도 같은 뜻이 아닙니다."
                 ),
             },
         }
@@ -875,17 +884,14 @@ class LiveAssemblyServices:
                 rows.append(recovered)
                 recovered_status_by_number[bill_no] = recovered
             hashes.extend(status_hashes)
+        self._broad_bill_terms = []
         if not bill_numbers:
-            for candidate in queries:
-                if self._deadline_expired(deadline_at):
-                    break
-                fetched_rows, source_hashes = self._fetch_complete(
-                    BILL_DATASET,
-                    page_size=1000,
-                    parameters={"AGE": assembly_term, "BILL_NAME": candidate},
-                )
-                rows.extend(fetched_rows)
-                hashes.extend(source_hashes)
+            rows, hashes = self._fetch_topic_bills(
+                queries,
+                reviewed=_reviewed_bill_terms(query),
+                assembly_term=assembly_term,
+                deadline_at=deadline_at,
+            )
         rows = _unique_rows(rows, "BILL_NO")
         rows = _filter_bills_by_proposal_scope(
             rows,
@@ -937,6 +943,98 @@ class LiveAssemblyServices:
                     }
                 )
         return rows
+
+    def _fetch_topic_bills(
+        self,
+        queries: Iterable[str],
+        *,
+        reviewed: frozenset[str],
+        assembly_term: int,
+        deadline_at: float | None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Fetch bills per topic term without paging through words too broad to help.
+
+        The official row count, not a word list, decides breadth. A broad literal
+        contributes its first page only, unless no narrower term returned a bill.
+        """
+
+        rows: list[dict[str, Any]] = []
+        hashes: list[str] = []
+        broad: list[str] = []
+        narrow_found = False
+
+        def fetch(term: str) -> None:
+            fetched_rows, source_hashes = self._fetch_complete(
+                BILL_DATASET,
+                page_size=1000,
+                parameters={"AGE": assembly_term, "BILL_NAME": term},
+            )
+            rows.extend(fetched_rows)
+            hashes.extend(source_hashes)
+
+        for term in queries:
+            if self._deadline_expired(deadline_at):
+                return rows, hashes
+            if term in reviewed:
+                fetch(term)
+                narrow_found = narrow_found or bool(rows)
+                continue
+            page = self.client.fetch_page(
+                BILL_DATASET,
+                page_size=_LITERAL_BILL_ROW_LIMIT,
+                parameters={"AGE": assembly_term, "BILL_NAME": term},
+            )
+            rows.extend(page.rows)
+            hashes.append(page.source_hash)
+            if page.total_count is not None and page.total_count > len(page.rows):
+                broad.append(term)
+            else:
+                narrow_found = narrow_found or bool(page.rows)
+        if not narrow_found:
+            for term in broad:
+                if self._deadline_expired(deadline_at):
+                    break
+                fetch(term)
+            broad = []
+        self._broad_bill_terms = broad
+        return rows, hashes
+
+    def _fetch_agenda_meetings(
+        self,
+        terms: Iterable[str],
+        *,
+        months: list[str],
+        assembly_term: int,
+        committee: str | None,
+        deadline_at: float | None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return meetings whose official agenda title contains a topic term.
+
+        ``SUB_NAME`` is a substring filter on the agenda title, so one year costs a
+        few hundred rows instead of every agenda item of every committee.
+        """
+
+        rows: list[dict[str, Any]] = []
+        api_calls = 0
+        years = range(int(months[0][:4]), int(months[-1][:4]) + 1) if months else ()
+        for year in years:
+            for source in (MeetingSource.COMMITTEE, MeetingSource.PLENARY):
+                for term in terms:
+                    if self._deadline_expired(deadline_at):
+                        return rows, api_calls
+                    parameters: dict[str, str | int] = {
+                        "DAE_NUM": assembly_term,
+                        "CONF_DATE": str(year),
+                        "SUB_NAME": term,
+                    }
+                    if committee and source is MeetingSource.COMMITTEE:
+                        parameters["COMM_NAME"] = committee
+                    fetched_rows, _source_hashes = self._fetch_complete(
+                        DATASET_BY_SOURCE[source], page_size=1000, parameters=parameters
+                    )
+                    api_calls += 1
+                    rows.extend(fetched_rows)
+        return rows, api_calls
 
     def _fetch_complete(
         self,
@@ -1288,10 +1386,31 @@ class LiveAssemblyServices:
                 )
                 deadline_exceeded = deadline_exceeded or self._deadline_expired(deadline_at)
         else:
-            for date_query in _meeting_date_queries(
-                queried_months,
-                as_of=self._now().date(),
-            ):
+            agenda_terms = _agenda_terms(query, self._broad_bill_terms) if ingest_minutes else []
+            if agenda_terms:
+                agenda_rows, agenda_calls = self._fetch_agenda_meetings(
+                    agenda_terms,
+                    months=queried_months,
+                    assembly_term=term,
+                    committee=committee,
+                    deadline_at=deadline_at,
+                )
+                api_calls += agenda_calls
+                rows.extend(
+                    _filter_meeting_rows_by_scope(agenda_rows, scope, effective_queried_months)
+                )
+            # Without a single matching agenda title, fall back to reading every
+            # meeting of the window: the topic may only appear in the discussion.
+            agenda_matched = bool(rows)
+            if agenda_matched:
+                scope["candidate_basis"] = "agenda_title_topic"
+                scope["agenda_terms"] = agenda_terms
+            date_queries = (
+                []
+                if agenda_matched
+                else _meeting_date_queries(queried_months, as_of=self._now().date())
+            )
+            for date_query in date_queries:
                 for source in (MeetingSource.COMMITTEE, MeetingSource.PLENARY):
                     if self._deadline_expired(deadline_at):
                         deadline_exceeded = True
@@ -1324,7 +1443,14 @@ class LiveAssemblyServices:
                 deadline_exceeded = True
         rows = _filter_meeting_rows_by_scope(rows, scope, effective_queried_months)
         candidates = distinct_minutes_rows(tuple(rows))
-        candidates.sort(key=lambda row: _meeting_relevance(row, query, committee), reverse=True)
+        focus_terms = scope.get("agenda_terms") or []
+        candidates.sort(
+            key=lambda row: (
+                _agenda_focus(row, focus_terms),
+                *_meeting_relevance(row, query, committee),
+            ),
+            reverse=True,
+        )
         meeting_repository = MeetingRepository(self.database)
         for row in candidates:
             try:
@@ -1444,6 +1570,7 @@ class LiveAssemblyServices:
             "minutes_failures_in_window": failures,
             "failed_official_urls": failed_urls,
             "minutes_limit": effective_minutes_limit,
+            "broad_bill_terms_first_page_only": list(self._broad_bill_terms),
             "months_queried": effective_queried_months,
             "query_marker_months": queried_months,
             "temporal_scope": scope,
@@ -1526,21 +1653,7 @@ def _bill_queries(query: str) -> list[str]:
     # unrelated bills before exact identity resolution.
     if inferred:
         return [inferred]
-    try:
-        reviewed = []
-        for expansion in LEGAL_TERMINOLOGY.expand(query).expansions:
-            reviewed.append(expansion.term)
-            # Official bill titles legitimately mix the Korean concept and its
-            # common Latin-script alias (for example, "AI 바이오헬스").
-            if expansion.term == "인공지능":
-                reviewed.append("AI")
-    except ValueError:
-        reviewed = []
-    terms = [term for term in query_terms(query) if _is_bill_query_term(term)]
-    candidates = [
-        *reviewed,
-        *terms,
-    ]
+    candidates = [*_reviewed_terms(query), *_literal_topic_terms(query)]
     compact = list(
         dict.fromkeys(candidate.strip() for candidate in candidates if candidate.strip())
     )
@@ -1550,9 +1663,83 @@ def _bill_queries(query: str) -> list[str]:
     return compact or ([query.strip()] if query.strip() else [])
 
 
+def _reviewed_terms(query: str) -> list[str]:
+    """Return vetted legislative vocabulary found in the question."""
+
+    try:
+        expansions = LEGAL_TERMINOLOGY.expand(query).expansions
+    except ValueError:
+        return []
+    reviewed: list[str] = []
+    for expansion in expansions:
+        reviewed.append(expansion.term)
+        # Official bill titles legitimately mix the Korean concept and its
+        # common Latin-script alias (for example, "AI 바이오헬스").
+        if expansion.term == "인공지능":
+            reviewed.append("AI")
+    return reviewed
+
+
+def _reviewed_bill_terms(query: str) -> frozenset[str]:
+    inferred = infer_bill_title_query(query)
+    return frozenset((*_reviewed_terms(query), *((inferred,) if inferred else ())))
+
+
+def _literal_topic_terms(query: str) -> list[str]:
+    """Keep the user's own subject words, preferring the particle-free form."""
+
+    terms: list[str] = []
+    for word in WORDS.findall(query):
+        forms = query_terms(word)
+        if is_committee_name(forms[-1]) or not all(_is_bill_query_term(form) for form in forms):
+            continue
+        # "피해자와" can never occur in a title, but "전문가" merely looks as if it
+        # ended in a particle, so an ambiguous one-syllable ending keeps both forms.
+        if len(forms) == 2 and not forms[0].endswith(("이", "가", "과", "로")):
+            forms = forms[1:]
+        terms.extend(forms)
+    subjects = [term for term in terms if not is_policy_action(term)]
+    return list(dict.fromkeys(subjects or terms))
+
+
+def _unmatched_subject_terms(query: str, result: dict[str, Any]) -> list[str]:
+    """List the user's subject words that no selected bill title or speech contains.
+
+    "의대 정원" can match only 정원, which in a bill title usually means a garden.
+    Naming the missing word keeps that partial match from reading as an answer.
+    """
+
+    texts = [
+        *(str(bill.get("name") or "") for bill in result.get("bills", [])),
+        *(str(speech.get("text") or "") for speech in result.get("speeches", [])),
+    ]
+    joined = "\n".join(re.sub(r"\s+", "", text) for text in texts)
+    unmatched: list[str] = []
+    for word in WORDS.findall(query):
+        kept = _literal_topic_terms(word)
+        if kept and not is_policy_action(kept[-1]) and not any(term in joined for term in kept):
+            unmatched.append(kept[-1])
+    return list(dict.fromkeys(unmatched))
+
+
+def _agenda_terms(query: str, broad_terms: Iterable[str] = ()) -> list[str]:
+    """Return the shortest set of substrings that finds the topic in agenda titles."""
+
+    if bill_numbers := extract_bill_numbers(query):
+        return bill_numbers[:_AGENDA_TERM_LIMIT]
+    broad = set(broad_terms)
+    terms = [term for term in _bill_queries(query) if term not in broad]
+    if terms == [query.strip()] and " " in terms[0]:
+        return []
+    narrowest = [
+        term for term in terms if not any(other != term and other in term for other in terms)
+    ]
+    return narrowest[:_AGENDA_TERM_LIMIT]
+
+
 def _is_bill_query_term(term: str) -> bool:
     value = term.strip()
-    if len(value) < 2 or value in _STOPWORDS:
+    if len(value) < 2 or value in _STOPWORDS or is_generic_term(value.casefold()):
         return False
     if _NUMBERED_SCOPE_TERM.fullmatch(value):
         return False
@@ -2836,11 +3023,14 @@ def _research_pagination(refresh: dict[str, Any]) -> dict[str, Any]:
         )
     )
     window_complete = not has_more and failures == 0 and not deadline_exceeded
+    # Matching agenda titles is a focused selection. Remarks made under an
+    # unrelated agenda item were never read, so it can not prove completeness.
+    agenda_selected = temporal_scope.get("candidate_basis") == "agenda_title_topic"
     # A resolved single-measure summary is complete for its bounded core when
     # every requested stage selection was checked. It is never relabelled as an
     # exhaustive candidate inventory; unselected exact-agenda rows stay visible.
     overall_complete = window_complete and (
-        temporal_scope.get("explicit") is True or targeted_measure
+        (temporal_scope.get("explicit") is True and not agenda_selected) or targeted_measure
     )
     return {
         "complete": overall_complete,
@@ -2848,8 +3038,14 @@ def _research_pagination(refresh: dict[str, Any]) -> dict[str, Any]:
         "window_complete": window_complete,
         "partial": not overall_complete,
         "window_partial": not window_complete,
-        "completion_scope": ("bounded_targeted_core" if targeted_measure else "temporal_window"),
-        "candidate_inventory_complete": unselected_candidates == 0,
+        "completion_scope": (
+            "bounded_targeted_core"
+            if targeted_measure
+            else "agenda_title_matches"
+            if agenda_selected
+            else "temporal_window"
+        ),
+        "candidate_inventory_complete": unselected_candidates == 0 and not agenda_selected,
         "unselected_candidate_count": unselected_candidates,
         "deadline_exceeded": deadline_exceeded,
         "temporal_scope": temporal_scope,
@@ -2869,6 +3065,9 @@ def _research_pagination(refresh: dict[str, Any]) -> dict[str, Any]:
                         "The exact measure's bounded stage core has been checked; do not "
                         "describe it as an exhaustive meeting inventory."
                         if targeted_measure and overall_complete
+                        else "Every meeting whose agenda title names the topic was checked. "
+                        "Remarks under other agenda items were not read; disclose that limit."
+                        if agenda_selected
                         else (
                             "The explicit temporal scope has been checked."
                             if overall_complete
@@ -3260,6 +3459,27 @@ def _bill_external_id(row: dict[str, Any]) -> str | None:
         return None
     values = urllib.parse.parse_qs(urllib.parse.urlsplit(detail_url).query)
     return values.get("billId", [None])[0]
+
+
+def _agenda_focus(row: dict[str, Any], agenda_terms: Iterable[str]) -> int:
+    """Prefer meetings that deliberated the topic over ones that merely listed it.
+
+    A plenary-size agenda can carry one matching title among two hundred, while a
+    subcommittee or a public hearing spends the sitting on it.
+    """
+
+    terms = tuple(agenda_terms)
+    if not terms:
+        return 0
+    matching = [
+        line
+        for line in str(row.get("agenda_text") or "").splitlines()
+        if any(term in line for term in terms)
+    ]
+    detailed = "소위" in str(_value(row, "COMM_NAME", "CMIT_NM", "SB_CMIT_NM") or "") or any(
+        "공청회" in line and "의결" not in line for line in matching
+    )
+    return min(len(matching), 3) + (2 if detailed else 0)
 
 
 def _meeting_relevance(row: dict[str, Any], query: str, committee: str | None) -> tuple[int, str]:

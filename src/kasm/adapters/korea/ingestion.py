@@ -189,7 +189,7 @@ class OpenAssemblyIngestor:
             for relation in relations:
                 self.relations.save(relation)
             for bill in agenda_bills:
-                self.bills.save(bill)
+                self.bills.save_if_absent(bill)
         # Bill-first and minutes-first refresh orders produce the same graph.
         from .bills import rebuild_speech_bill_links
 

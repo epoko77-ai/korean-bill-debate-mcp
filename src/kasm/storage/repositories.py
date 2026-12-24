@@ -116,6 +116,17 @@ class BillRepository(Repository[Bill]):
     def save(self, bill: Bill) -> None:
         _upsert(self.connection, self.table, bill.to_dict(), "id")
 
+    def save_if_absent(self, bill: Bill) -> None:
+        """Bootstrap a bill known only from an agenda without touching official metadata."""
+
+        data = bill.to_dict()
+        self.connection.execute(
+            f"INSERT INTO {self.table} ({','.join(data)}) VALUES ({','.join('?' for _ in data)}) "
+            "ON CONFLICT DO NOTHING",
+            list(data.values()),
+        )
+        self.connection.commit()
+
     def save_many(self, bills: Iterable[Bill]) -> None:
         with self.connection:
             for bill in bills:
