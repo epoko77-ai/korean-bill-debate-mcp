@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
-TERMINOLOGY_VERSION: Final = "2026.12.1"
+TERMINOLOGY_VERSION: Final = "2026.12.2"
 MAX_TERMINOLOGY_INPUT_CHARS: Final = 1_000
 MAX_TERMINOLOGY_EXPANSIONS: Final = 64
 
@@ -608,6 +608,248 @@ _CONCEPTS: Final = (
         "이동통신단말장치 유통구조 개선에 관한 법률",
         TermCategory.STATUTE,
         ("단통법", "단말기유통법"),
+    ),
+    # Everyday names of statutes. Each canonical title was checked against the official
+    # bill list of the 22nd Assembly, where none of the short names finds a bill.
+    TerminologyConcept(
+        "stalking_prevention_act",
+        "스토킹방지 및 피해자보호 등에 관한 법률",
+        TermCategory.STATUTE,
+        ("스토킹방지법",),
+    ),
+    TerminologyConcept(
+        "stalking_punishment_act",
+        "스토킹범죄의 처벌 등에 관한 법률",
+        TermCategory.STATUTE,
+        ("스토킹처벌법",),
+    ),
+    TerminologyConcept(
+        "domestic_violence_prevention_act",
+        "가정폭력방지 및 피해자보호 등에 관한 법률",
+        TermCategory.STATUTE,
+        ("가정폭력방지법",),
+    ),
+    TerminologyConcept(
+        "domestic_violence_punishment_act",
+        "가정폭력범죄의 처벌 등에 관한 특례법",
+        TermCategory.STATUTE,
+        ("가정폭력처벌법",),
+    ),
+    TerminologyConcept(
+        "sexual_violence_prevention_act",
+        "성폭력방지 및 피해자보호 등에 관한 법률",
+        TermCategory.STATUTE,
+        ("성폭력방지법",),
+    ),
+    TerminologyConcept(
+        "sexual_violence_punishment_act",
+        "성폭력범죄의 처벌 등에 관한 특례법",
+        TermCategory.STATUTE,
+        ("성폭력처벌법", "성폭력특례법"),
+    ),
+    TerminologyConcept(
+        "child_abuse_punishment_act",
+        "아동학대범죄의 처벌 등에 관한 특례법",
+        TermCategory.STATUTE,
+        ("아동학대처벌법",),
+    ),
+    TerminologyConcept(
+        "youth_sex_protection_act",
+        "아동·청소년의 성보호에 관한 법률",
+        TermCategory.STATUTE,
+        ("아청법", "청소년성보호법"),
+    ),
+    TerminologyConcept(
+        "school_violence_act",
+        "학교폭력예방 및 대책에 관한 법률",
+        TermCategory.STATUTE,
+        ("학교폭력예방법", "학폭예방법", "학폭법"),
+    ),
+    TerminologyConcept(
+        "jeonse_fraud_act",
+        "전세사기피해자 지원 및 주거안정에 관한 특별법",
+        TermCategory.STATUTE,
+        ("전세사기특별법", "전세사기피해자법"),
+    ),
+    TerminologyConcept(
+        "urban_renewal_act",
+        "도시 및 주거환경정비법",
+        TermCategory.STATUTE,
+        ("도시정비법", "도정법"),
+    ),
+    TerminologyConcept(
+        "fair_trade_act",
+        "독점규제 및 공정거래에 관한 법률",
+        TermCategory.STATUTE,
+        ("공정거래법",),
+    ),
+    TerminologyConcept(
+        "fair_labeling_act",
+        "표시·광고의 공정화에 관한 법률",
+        TermCategory.STATUTE,
+        ("표시광고법",),
+    ),
+    TerminologyConcept(
+        "win_win_cooperation_act",
+        "대·중소기업 상생협력 촉진에 관한 법률",
+        TermCategory.STATUTE,
+        ("상생협력법",),
+    ),
+    TerminologyConcept(
+        "small_merchant_support_act",
+        "소상공인 보호 및 지원에 관한 법률",
+        TermCategory.STATUTE,
+        ("소상공인지원법", "소상공인보호법"),
+    ),
+    TerminologyConcept(
+        "capital_markets_act",
+        "자본시장과 금융투자업에 관한 법률",
+        TermCategory.STATUTE,
+        ("자본시장법",),
+    ),
+    TerminologyConcept(
+        "credit_information_act",
+        "신용정보의 이용 및 보호에 관한 법률",
+        TermCategory.STATUTE,
+        ("신용정보법",),
+    ),
+    TerminologyConcept(
+        "financial_consumer_act",
+        "금융소비자 보호에 관한 법률",
+        TermCategory.STATUTE,
+        ("금융소비자보호법", "금소법"),
+    ),
+    TerminologyConcept(
+        "credit_finance_business_act",
+        "여신전문금융업법",
+        TermCategory.STATUTE,
+        ("여전법",),
+    ),
+    TerminologyConcept(
+        "electronic_finance_act",
+        "전자금융거래법",
+        TermCategory.STATUTE,
+        ("전금법",),
+    ),
+    TerminologyConcept(
+        "personal_information_act",
+        "개인정보 보호법",
+        TermCategory.STATUTE,
+        ("개인정보법",),
+    ),
+    TerminologyConcept(
+        "information_network_act",
+        "정보통신망 이용촉진 및 정보보호 등에 관한 법률",
+        TermCategory.STATUTE,
+        ("정보통신망법", "정통망법"),
+    ),
+    TerminologyConcept(
+        "semiconductor_act",
+        "반도체산업 경쟁력 강화 및 지원에 관한 특별법",
+        TermCategory.STATUTE,
+        ("반도체특별법", "반도체지원법"),
+    ),
+    TerminologyConcept(
+        "high_level_waste_act",
+        "고준위 방사성폐기물 관리에 관한 특별법",
+        TermCategory.STATUTE,
+        ("고준위방폐물법", "고준위방폐장법", "고준위특별법", "고준위법"),
+    ),
+    TerminologyConcept(
+        "carbon_neutrality_act",
+        "기후위기 대응을 위한 탄소중립ㆍ녹색성장 기본법",
+        TermCategory.STATUTE,
+        ("탄소중립기본법", "탄소중립법"),
+    ),
+    TerminologyConcept(
+        "labor_standards_act",
+        "근로기준법",
+        TermCategory.STATUTE,
+        ("근기법",),
+    ),
+    TerminologyConcept(
+        "occupational_safety_act",
+        "산업안전보건법",
+        TermCategory.STATUTE,
+        ("산업안전법", "산안법"),
+    ),
+    TerminologyConcept(
+        "temporary_agency_act",
+        "파견근로자 보호 등에 관한 법률",
+        TermCategory.STATUTE,
+        ("근로자파견법", "파견법"),
+    ),
+    TerminologyConcept(
+        "fixed_term_act",
+        "기간제 및 단시간근로자 보호 등에 관한 법률",
+        TermCategory.STATUTE,
+        ("기간제법",),
+    ),
+    TerminologyConcept(
+        "specific_crimes_act",
+        "특정범죄 가중처벌 등에 관한 법률",
+        TermCategory.STATUTE,
+        ("특정범죄가중처벌법", "특가법"),
+    ),
+    TerminologyConcept(
+        "specific_economic_crimes_act",
+        "특정경제범죄 가중처벌 등에 관한 법률",
+        TermCategory.STATUTE,
+        ("특정경제범죄가중처벌법", "특경가법", "특경법"),
+    ),
+    TerminologyConcept(
+        "assembly_demonstration_act",
+        "집회 및 시위에 관한 법률",
+        TermCategory.STATUTE,
+        ("집회시위법", "집시법"),
+    ),
+    TerminologyConcept(
+        "state_contract_act",
+        "국가를 당사자로 하는 계약에 관한 법률",
+        TermCategory.STATUTE,
+        ("국가계약법",),
+    ),
+    TerminologyConcept(
+        "local_contract_act",
+        "지방자치단체를 당사자로 하는 계약에 관한 법률",
+        TermCategory.STATUTE,
+        ("지방계약법",),
+    ),
+    TerminologyConcept(
+        "health_insurance_act",
+        "국민건강보험법",
+        TermCategory.STATUTE,
+        ("건보법",),
+    ),
+    TerminologyConcept(
+        "medical_dispute_act",
+        "의료사고 피해구제 및 의료분쟁 조정 등에 관한 법률",
+        TermCategory.STATUTE,
+        ("의료분쟁조정법", "의료사고피해구제법"),
+    ),
+    TerminologyConcept(
+        "narcotics_control_act",
+        "마약류 관리에 관한 법률",
+        TermCategory.STATUTE,
+        ("마약류관리법", "마약관리법"),
+    ),
+    TerminologyConcept(
+        "farm_products_market_act",
+        "농수산물 유통 및 가격안정에 관한 법률",
+        TermCategory.STATUTE,
+        ("농안법",),
+    ),
+    TerminologyConcept(
+        "grain_management_act",
+        "양곡관리법",
+        TermCategory.STATUTE,
+        ("양곡법",),
+    ),
+    TerminologyConcept(
+        "telecom_financial_fraud",
+        "전기통신금융사기",
+        TermCategory.ISSUE,
+        ("보이스피싱",),
     ),
 )
 

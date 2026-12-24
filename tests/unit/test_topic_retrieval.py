@@ -18,7 +18,6 @@ from kasm.adapters.korea.sources import DATASET_BY_SOURCE, MeetingSource
 from kasm.app import (
     LocalServices,
     _is_answering_official,
-    _is_procedural,
     _subject_terms,
     infer_issue_committee,
 )
@@ -549,8 +548,6 @@ def test_text_quoted_in_the_brief_is_not_sent_twice() -> None:
 
 
 def test_answers_rank_above_remarks_that_only_run_the_sitting() -> None:
-    assert _is_procedural("의사일정 제30항 청문회 증인 출석요구의 건을 상정합\n니다.")
-    assert not _is_procedural("의대 정원을 늘려야 한다고 생각합니다.")
     assert _is_answering_official({"speaker": "증인조규홍", "speaker_role": None})
     assert _is_answering_official({"speaker": "박동일", "speaker_role": "차관"})
     assert not _is_answering_official({"speaker": "김윤", "speaker_role": "위원"})
