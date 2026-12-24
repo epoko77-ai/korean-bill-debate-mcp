@@ -11,7 +11,7 @@ from .normalizer import normalize_name, normalize_organization, normalize_role, 
 # Increment whenever attribution-affecting parsing rules change.  Cache reuse
 # is keyed by this value; keeping v5 after the role-layout fixes caused hosted
 # requests to reuse stale speakers and miss otherwise recoverable turns.
-PARSER_VERSION = "korea-rules-v8"
+PARSER_VERSION = "korea-rules-v9"
 
 # Real transcripts most commonly use ○ or ◯, with optional spaces and a colon.
 _BULLET_MARKER = re.compile(
@@ -27,6 +27,15 @@ _TRAILING_BILL_AGENDA = re.compile(
 )
 _PROCEEDING = re.compile(
     r"^[（(](?P<kind>정회|속개|산회|박수|웃음|자료 제출|서면 답변|발언 취소|발언 정정)[^)）]*[)）]$"
+)
+
+# Attendance, voting rolls and reports are printed after the closing note. They stand below
+# the last remark on the page, but nobody said them.
+_ATTENDANCE_LIST = re.compile(
+    r"(?m)^[ \t]*[○◯●][ \t]*출[ \t]*석[ \t]*[위의][ \t]*원[ \t]*(?:[（(]|$)"
+)
+_CLOSING_NOTE = re.compile(
+    r"(?m)^[ \t]*[（(][^()（）\n]{0,40}(?:산[ \t]*회|폐[ \t]*회)[ \t]*[)）][ \t]*$"
 )
 
 _ROLE_SUFFIXES = (
@@ -270,6 +279,7 @@ class KoreaTranscriptParser:
                 or locator_prefix
             )
         result = ParseResult()
+        source = source[: _end_of_debate(source)]
         matches = self._markers(source)
         if not matches:
             excerpt = normalize_text(source)[:160]
@@ -402,6 +412,16 @@ class KoreaTranscriptParser:
         # Colon markers are fallback-only: mixing them tends to mistake times
         # and headings for speakers.
         return bullet or list(_COLON_MARKER.finditer(source))
+
+
+def _end_of_debate(source: str) -> int:
+    """Return where the spoken record ends and the printed appendix begins."""
+
+    attendance = max((match.start() for match in _ATTENDANCE_LIST.finditer(source)), default=None)
+    if attendance is None:
+        return len(source)
+    closing = [match.end() for match in _CLOSING_NOTE.finditer(source, 0, attendance)]
+    return closing[-1] if closing else attendance
 
 
 def _is_personal_name(value: str) -> bool:

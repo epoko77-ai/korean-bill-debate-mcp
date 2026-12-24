@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from kasm import __version__
+from kasm.core.files import write_atomically
 
 from .pdf_text import FallbackExtractor, extract_minutes_text
 
@@ -67,7 +68,7 @@ class MinutesFetcher:
                 raise RuntimeError(f"official minutes request failed: {exc}") from exc
             if not raw.startswith(b"%PDF-"):
                 raise RuntimeError("official minutes response is not a PDF")
-            pdf_path.write_bytes(raw)
+            write_atomically(pdf_path, raw)
         raw = pdf_path.read_bytes()
         source_hash = hashlib.sha256(raw).hexdigest()
         if refresh or not text_path.exists():

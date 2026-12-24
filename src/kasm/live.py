@@ -9,6 +9,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ from kasm.adapters.korea.bills import (
 )
 from kasm.adapters.korea.client import AssemblyOpenApiClient
 from kasm.adapters.korea.documents import BillDocumentFetcher, BillDocumentsClient
-from kasm.adapters.korea.fetcher import MinutesFetcher
+from kasm.adapters.korea.fetcher import FetchedMinutes, MinutesFetcher
 from kasm.adapters.korea.ingestion import meeting_from_open_assembly_row
 from kasm.adapters.korea.parser import PARSER_VERSION
 from kasm.adapters.korea.pipeline import OpenAssemblyPipeline, distinct_minutes_rows
@@ -31,6 +32,7 @@ from kasm.app import (
     is_committee_name,
     reviewed_terms,
 )
+from kasm.core.concurrency import run_all, started
 from kasm.core.models import BillDocument
 from kasm.core.quality import issue_quality
 from kasm.core.relations import ANSWERING_ROLES
@@ -49,7 +51,11 @@ from kasm.search.lexical import WORDS, query_terms
 from kasm.search.measure_aliases import MeasureAliasHint, resolve_measure_alias
 from kasm.search.terminology import LEGAL_TERMINOLOGY
 from kasm.storage.database import Database
-from kasm.storage.repositories import BillDocumentRepository, MeetingRepository
+from kasm.storage.repositories import (
+    BillDocumentRepository,
+    MeetingRepository,
+    transaction,
+)
 
 _DATE_MONTH = re.compile(r"(?P<year>(?:19|20)\d{2})[.\-/년 ]+\s*(?P<month>1[0-2]|0?[1-9])")
 _DATE_YEAR = re.compile(r"(?<!\d)(?P<year>(?:19|20)\d{2})(?!\d)")
@@ -748,6 +754,7 @@ class LiveAssemblyServices:
         )
         date_from = filters.get("date_from")
         date_to = filters.get("date_to")
+        started_at = time.perf_counter()
         bills = self._refresh_bills(
             query=query,
             assembly_term=term,
@@ -756,6 +763,7 @@ class LiveAssemblyServices:
             date_from=date_from,
             date_to=date_to,
         )
+        bill_search_seconds = round(time.perf_counter() - started_at, 1)
         months = self._months_for_query(query, date_from, date_to, assembly_term=term)
         requested_months = _requested_months(query, date_from, date_to)
         if measure_hint is not None and not requested_months:
@@ -847,6 +855,8 @@ class LiveAssemblyServices:
                 date_to=date_to,
             ),
         )
+        elapsed_seconds = self.last_refresh.setdefault("elapsed_seconds", {})
+        elapsed_seconds["bill_search"] = bill_search_seconds
         return term
 
     def _selected_assembly_term(self, query: str, filters: dict[str, Any]) -> int:
@@ -880,35 +890,16 @@ class LiveAssemblyServices:
         rows: list[dict[str, Any]] = []
         hashes: list[str] = []
         recovered_status_by_number: dict[str, dict[str, Any]] = {}
-        for bill_no in bill_numbers:
-            if self._deadline_expired(deadline_at):
-                break
-            fetched_rows, source_hashes = self._fetch_complete(
-                BILL_DATASET,
-                page_size=10,
-                parameters={"AGE": assembly_term, "BILL_NO": bill_no},
-            )
-            exact_rows = [row for row in fetched_rows if _value(row, "BILL_NO") == bill_no]
-            rows.extend(exact_rows)
+        lookup = partial(
+            self._fetch_bill_by_number, assembly_term=assembly_term, deadline_at=deadline_at
+        )
+        for bill_no, (found, from_status_feed, source_hashes) in zip(
+            bill_numbers, run_all([partial(lookup, value) for value in bill_numbers]), strict=True
+        ):
+            rows.extend(found)
             hashes.extend(source_hashes)
-            if exact_rows:
-                continue
-            # Committee alternatives can appear in the official status feed even
-            # when the main proposal endpoint returns no row. Recover that exact
-            # vehicle instead of silently leaving only a nickname-registry hint.
-            if self._deadline_expired(deadline_at):
-                break
-            status_rows, status_hashes = self._fetch_complete(
-                BILL_STATUS_DATASET,
-                page_size=10,
-                parameters={"AGE": assembly_term, "BILL_NO": bill_no},
-            )
-            exact_status_rows = [row for row in status_rows if _value(row, "BILL_NO") == bill_no]
-            if exact_status_rows:
-                recovered = exact_status_rows[0]
-                rows.append(recovered)
-                recovered_status_by_number[bill_no] = recovered
-            hashes.extend(status_hashes)
+            if from_status_feed:
+                recovered_status_by_number[bill_no] = found[0]
         self._broad_bill_terms = []
         if not bill_numbers:
             rows, hashes = self._fetch_topic_bills(
@@ -930,21 +921,24 @@ class LiveAssemblyServices:
         if rows:
             source_hash = hashlib.sha256("".join(hashes).encode()).hexdigest()
             ingest_bill_rows(self.database, rows, source_hash=source_hash)
-            status_targets = rows if bill_numbers or len(rows) == 1 else []
-            for row in status_targets:
-                refreshed_bill_no = _value(row, "BILL_NO")
-                status_row = (
-                    recovered_status_by_number.get(refreshed_bill_no)
-                    or self._refresh_bill_status(
-                        refreshed_bill_no,
-                        assembly_term=assembly_term,
-                        deadline_at=deadline_at,
-                    )
-                    if refreshed_bill_no
-                    else None
-                )
-                if status_row is not None:
-                    row.update(status_row)
+            status_targets = {
+                number: row
+                for row in (rows if bill_numbers or len(rows) == 1 else [])
+                if (number := _value(row, "BILL_NO"))
+            }
+            for bill_no, recovered in recovered_status_by_number.items():
+                if bill_no in status_targets:
+                    status_targets.pop(bill_no).update(recovered)
+            status = partial(
+                self._fetch_bill_status, assembly_term=assembly_term, deadline_at=deadline_at
+            )
+            for row, found_status in zip(
+                status_targets.values(),
+                run_all([partial(status, number) for number in status_targets]),
+                strict=True,
+            ):
+                if found_status is not None:
+                    row.update(self._store_bill_status(*found_status))
             if include_documents:
                 for row in rows:
                     self._refresh_bill_documents(row)
@@ -968,6 +962,31 @@ class LiveAssemblyServices:
                     }
                 )
         return rows
+
+    def _fetch_bill_by_number(
+        self, bill_no: str, *, assembly_term: int, deadline_at: float | None
+    ) -> tuple[list[dict[str, Any]], bool, list[str]]:
+        """Return the exact bill, whether only the status feed knew it, and the page hashes."""
+
+        hashes: list[str] = []
+        # Committee alternatives can appear in the official status feed even
+        # when the main proposal endpoint returns no row. Recover that exact
+        # vehicle instead of silently leaving only a nickname-registry hint.
+        for dataset in (BILL_DATASET, BILL_STATUS_DATASET):
+            if self._deadline_expired(deadline_at):
+                break
+            fetched_rows, source_hashes = self._fetch_complete(
+                dataset,
+                page_size=10,
+                parameters={"AGE": assembly_term, "BILL_NO": bill_no},
+            )
+            hashes.extend(source_hashes)
+            exact = [row for row in fetched_rows if _value(row, "BILL_NO") == bill_no]
+            if exact and dataset == BILL_STATUS_DATASET:
+                return exact[:1], True, hashes
+            if exact:
+                return exact, False, hashes
+        return [], False, hashes
 
     def _with_official_law_names(self, query: str, *, assembly_term: int) -> str:
         """Replace the everyday name of a law with the wording that official titles use.
@@ -1033,38 +1052,39 @@ class LiveAssemblyServices:
         broad: list[str] = []
         narrow_found = False
 
-        def fetch(term: str) -> None:
-            fetched_rows, source_hashes = self._fetch_complete(
-                BILL_DATASET,
-                page_size=1000,
-                parameters={"AGE": assembly_term, "BILL_NAME": term},
-            )
-            rows.extend(fetched_rows)
-            hashes.extend(source_hashes)
-
-        for term in queries:
+        def fetch(term: str, *, every_page: bool) -> tuple[list[dict[str, Any]], list[str], bool]:
             if self._deadline_expired(deadline_at):
-                return rows, hashes
-            if term in reviewed:
-                fetch(term)
-                narrow_found = narrow_found or bool(rows)
-                continue
+                return [], [], False
+            parameters: dict[str, str | int] = {"AGE": assembly_term, "BILL_NAME": term}
+            if every_page:
+                fetched_rows, source_hashes = self._fetch_complete(
+                    BILL_DATASET, page_size=1000, parameters=parameters
+                )
+                return fetched_rows, source_hashes, False
             page = self.client.fetch_page(
-                BILL_DATASET,
-                page_size=_LITERAL_BILL_ROW_LIMIT,
-                parameters={"AGE": assembly_term, "BILL_NAME": term},
+                BILL_DATASET, page_size=_LITERAL_BILL_ROW_LIMIT, parameters=parameters
             )
-            rows.extend(page.rows)
-            hashes.append(page.source_hash)
-            if page.total_count is not None and page.total_count > len(page.rows):
+            cut_short = page.total_count is not None and page.total_count > len(page.rows)
+            return list(page.rows), [page.source_hash], cut_short
+
+        terms = list(queries)
+        for term, (found, source_hashes, cut_short) in zip(
+            terms,
+            run_all([partial(fetch, term, every_page=term in reviewed) for term in terms]),
+            strict=True,
+        ):
+            rows.extend(found)
+            hashes.extend(source_hashes)
+            if cut_short:
                 broad.append(term)
             else:
-                narrow_found = narrow_found or bool(page.rows)
+                narrow_found = narrow_found or bool(found)
         if not narrow_found:
-            for term in broad:
-                if self._deadline_expired(deadline_at):
-                    break
-                fetch(term)
+            for found, source_hashes, _ in run_all(
+                [partial(fetch, term, every_page=True) for term in broad]
+            ):
+                rows.extend(found)
+                hashes.extend(source_hashes)
             broad = []
         self._broad_bill_terms = broad
         return rows, hashes
@@ -1084,14 +1104,11 @@ class LiveAssemblyServices:
         few hundred rows instead of every agenda item of every committee.
         """
 
-        rows: list[dict[str, Any]] = []
-        api_calls = 0
         years = range(int(months[0][:4]), int(months[-1][:4]) + 1) if months else ()
+        searches: list[tuple[MeetingSource, dict[str, str | int]]] = []
         for year in years:
             for source in (MeetingSource.COMMITTEE, MeetingSource.PLENARY):
                 for term in terms:
-                    if self._deadline_expired(deadline_at):
-                        return rows, api_calls
                     parameters: dict[str, str | int] = {
                         "DAE_NUM": assembly_term,
                         "CONF_DATE": str(year),
@@ -1099,12 +1116,30 @@ class LiveAssemblyServices:
                     }
                     if committee and source is MeetingSource.COMMITTEE:
                         parameters["COMM_NAME"] = committee
-                    fetched_rows, _source_hashes = self._fetch_complete(
-                        DATASET_BY_SOURCE[source], page_size=1000, parameters=parameters
-                    )
-                    api_calls += 1
-                    rows.extend(fetched_rows)
-        return rows, api_calls
+                    searches.append((source, parameters))
+        found = self._fetch_meeting_rows(searches, deadline_at=deadline_at)
+        answered = [rows for rows in found if rows is not None]
+        return [row for rows in answered for row in rows], len(answered)
+
+    def _fetch_meeting_rows(
+        self,
+        searches: Iterable[tuple[MeetingSource, dict[str, str | int]]],
+        *,
+        deadline_at: float | None,
+    ) -> list[list[dict[str, Any]] | None]:
+        """Run official meeting searches side by side; one the deadline skipped is None."""
+
+        def fetch(
+            source: MeetingSource, parameters: dict[str, str | int]
+        ) -> list[dict[str, Any]] | None:
+            if self._deadline_expired(deadline_at):
+                return None
+            rows, _source_hashes = self._fetch_complete(
+                DATASET_BY_SOURCE[source], page_size=1000, parameters=parameters
+            )
+            return rows
+
+        return run_all([partial(fetch, source, parameters) for source, parameters in searches])
 
     def _fetch_complete(
         self,
@@ -1279,12 +1314,24 @@ class LiveAssemblyServices:
                     item[key] = cached[key]
 
     def _refresh_bill_status(
+        self, bill_no: str, *, assembly_term: int | None = None
+    ) -> dict[str, Any] | None:
+        found = self._fetch_bill_status(bill_no, assembly_term=assembly_term)
+        return self._store_bill_status(*found) if found is not None else None
+
+    def _store_bill_status(self, row: dict[str, Any], source_hash: str) -> dict[str, Any]:
+        ingest_bill_rows(self.database, [row], source_hash=source_hash)
+        return row
+
+    def _fetch_bill_status(
         self,
         bill_no: str,
         *,
         assembly_term: int | None = None,
         deadline_at: float | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any], str] | None:
+        """Return the official status row and its page hash without storing them."""
+
         if self._deadline_expired(deadline_at):
             return None
         term = _bill_assembly_term(bill_no) or assembly_term or self.assembly_term
@@ -1294,10 +1341,7 @@ class LiveAssemblyServices:
             parameters={"AGE": term, "BILL_NO": bill_no},
         )
         exact_rows = [row for row in page.rows if _value(row, "BILL_NO") == bill_no]
-        if exact_rows:
-            ingest_bill_rows(self.database, exact_rows, source_hash=page.source_hash)
-            return exact_rows[0]
-        return None
+        return (exact_rows[0], page.source_hash) if exact_rows else None
 
     def _deadline_expired(self, deadline_at: float | None) -> bool:
         return deadline_at is not None and self._monotonic() >= deadline_at
@@ -1381,6 +1425,77 @@ class LiveAssemblyServices:
             "gap_reason": None if loaded == len(links) else "review_report_fetch_failed",
         }
 
+    def _fetch_topic_meetings(
+        self,
+        query: str,
+        *,
+        agenda_terms: list[str],
+        scope: dict[str, Any],
+        months: list[str],
+        assembly_term: int,
+        committee: str | None,
+        deadline_at: float | None,
+    ) -> tuple[list[dict[str, Any]], int, list[str]]:
+        """Return the meetings on a topic, the API calls made and the months covered.
+
+        ``scope`` is updated with the way the meetings were found.
+        """
+
+        rows: list[dict[str, Any]] = []
+        api_calls = 0
+        if agenda_terms:
+            agenda_rows, api_calls = self._fetch_agenda_meetings(
+                agenda_terms,
+                months=months,
+                assembly_term=assembly_term,
+                committee=committee,
+                deadline_at=deadline_at,
+            )
+            rows = _filter_meeting_rows_by_scope(agenda_rows, scope, months)
+            if not scope.get("explicit") and _lead_subject_missing(query, agenda_terms, rows):
+                # Nobody asked for the recent window; it is only the default. When it
+                # does not name the subject, read the agenda titles of the whole term.
+                term_start = official_assembly_term(assembly_term).date_from.strftime("%Y-%m")
+                window_year = int(months[0][:4])
+                if int(term_start[:4]) < window_year:
+                    earlier_rows, earlier_calls = self._fetch_agenda_meetings(
+                        agenda_terms,
+                        months=[term_start, f"{window_year - 1}-12"],
+                        assembly_term=assembly_term,
+                        committee=committee,
+                        deadline_at=deadline_at,
+                    )
+                    api_calls += earlier_calls
+                    agenda_rows = [*agenda_rows, *earlier_rows]
+                term_months = sorted(_month_span(term_start, _month_end_date(months[-1])))
+                in_term = _filter_meeting_rows_by_scope(agenda_rows, scope, term_months)
+                if not _lead_subject_missing(query, agenda_terms, in_term):
+                    rows = in_term
+                    months = term_months
+                    scope.update(_temporal_window(term_months))
+                    scope["mode"] = "agenda_title_assembly_term"
+        if rows:
+            scope["candidate_basis"] = "agenda_title_topic"
+            scope["agenda_terms"] = agenda_terms
+            return rows, api_calls, months
+        # Without a single matching agenda title, fall back to reading every
+        # meeting of the window: the topic may only appear in the discussion.
+        searches: list[tuple[MeetingSource, dict[str, str | int]]] = []
+        for date_query in _meeting_date_queries(months, as_of=self._now().date()):
+            for source in (MeetingSource.COMMITTEE, MeetingSource.PLENARY):
+                parameters: dict[str, str | int] = {
+                    "DAE_NUM": assembly_term,
+                    "CONF_DATE": date_query,
+                }
+                if committee and source is MeetingSource.COMMITTEE:
+                    parameters["COMM_NAME"] = committee
+                searches.append((source, parameters))
+        for found in self._fetch_meeting_rows(searches, deadline_at=deadline_at):
+            if found is not None:
+                api_calls += 1
+                rows.extend(found)
+        return rows, api_calls, months
+
     def _refresh_meetings(
         self,
         *,
@@ -1395,6 +1510,7 @@ class LiveAssemblyServices:
         requested_stage_names: Iterable[str] = (),
         deadline_at: float | None = None,
     ) -> None:
+        started_at = time.perf_counter()
         term = assembly_term or self.assembly_term
         official_assembly_term(term)
         requested_stage_names = tuple(requested_stage_names)
@@ -1436,108 +1552,53 @@ class LiveAssemblyServices:
                 {date_query[:4] for _source, date_query, _bill_no in query_specs}
             )
             scope["exact_query_count"] = len(query_specs)
-            for source, date_query, bill_no in query_specs:
-                if self._deadline_expired(deadline_at):
+            # SUB_NAME is an exact bill-number constraint.  Adding the
+            # originating committee here would hide later referrals to a
+            # different committee and make the processing path incomplete.
+            searches: list[tuple[MeetingSource, dict[str, str | int]]] = [
+                (source, {"DAE_NUM": term, "CONF_DATE": date_query, "SUB_NAME": bill_no})
+                for source, date_query, bill_no in query_specs
+            ]
+            found = self._fetch_meeting_rows(searches, deadline_at=deadline_at)
+            for (_source, _date_query, bill_no), fetched_rows in zip(
+                query_specs, found, strict=True
+            ):
+                if fetched_rows is None:
                     deadline_exceeded = True
-                    break
-                parameters: dict[str, str | int] = {
-                    "DAE_NUM": term,
-                    "CONF_DATE": date_query,
-                    "SUB_NAME": bill_no,
-                }
-                # SUB_NAME is an exact bill-number constraint.  Adding the
-                # originating committee here would hide later referrals to a
-                # different committee and make the processing path incomplete.
-                fetched_rows, _source_hashes = self._fetch_complete(
-                    DATASET_BY_SOURCE[source], page_size=1000, parameters=parameters
-                )
+                    continue
                 api_calls += 1
                 rows.extend(
                     row for row in fetched_rows if _row_mentions_exact_bill(row, (bill_no,))
                 )
-                deadline_exceeded = deadline_exceeded or self._deadline_expired(deadline_at)
+            deadline_exceeded = deadline_exceeded or self._deadline_expired(deadline_at)
         else:
-            agenda_terms = _agenda_terms(query, self._broad_bill_terms) if ingest_minutes else []
-            if agenda_terms:
-                agenda_rows, agenda_calls = self._fetch_agenda_meetings(
-                    agenda_terms,
+            subcommittees: dict[str, str | int] = {"ERACO": f"제{term}대"}
+            if committee:
+                subcommittees["CMIT_NM"] = committee
+            list_subcommittees = partial(
+                self._fetch_meeting_rows,
+                [(MeetingSource.SUBCOMMITTEE, subcommittees)],
+                deadline_at=deadline_at,
+            )
+            # The list of subcommittee sittings does not depend on the topic.
+            with started([list_subcommittees]) as (subcommittee_list,):
+                rows, api_calls, effective_queried_months = self._fetch_topic_meetings(
+                    query,
+                    agenda_terms=(
+                        _agenda_terms(query, self._broad_bill_terms) if ingest_minutes else []
+                    ),
+                    scope=scope,
                     months=queried_months,
                     assembly_term=term,
                     committee=committee,
                     deadline_at=deadline_at,
                 )
-                api_calls += agenda_calls
-                in_window = _filter_meeting_rows_by_scope(agenda_rows, scope, queried_months)
-                if not scope.get("explicit") and _lead_subject_missing(
-                    query, agenda_terms, in_window
-                ):
-                    # Nobody asked for the recent window; it is only the default. When it
-                    # does not name the subject, read the agenda titles of the whole term.
-                    term_start = official_assembly_term(term).date_from.strftime("%Y-%m")
-                    window_year = int(queried_months[0][:4])
-                    if int(term_start[:4]) < window_year:
-                        earlier_rows, agenda_calls = self._fetch_agenda_meetings(
-                            agenda_terms,
-                            months=[term_start, f"{window_year - 1}-12"],
-                            assembly_term=term,
-                            committee=committee,
-                            deadline_at=deadline_at,
-                        )
-                        api_calls += agenda_calls
-                        agenda_rows = [*agenda_rows, *earlier_rows]
-                    term_months = sorted(
-                        _month_span(term_start, _month_end_date(queried_months[-1]))
-                    )
-                    in_term = _filter_meeting_rows_by_scope(agenda_rows, scope, term_months)
-                    if not _lead_subject_missing(query, agenda_terms, in_term):
-                        in_window = in_term
-                        effective_queried_months = term_months
-                        scope.update(_temporal_window(term_months))
-                        scope["mode"] = "agenda_title_assembly_term"
-                rows.extend(in_window)
-            # Without a single matching agenda title, fall back to reading every
-            # meeting of the window: the topic may only appear in the discussion.
-            agenda_matched = bool(rows)
-            if agenda_matched:
-                scope["candidate_basis"] = "agenda_title_topic"
-                scope["agenda_terms"] = agenda_terms
-            date_queries = (
-                []
-                if agenda_matched
-                else _meeting_date_queries(queried_months, as_of=self._now().date())
-            )
-            for date_query in date_queries:
-                for source in (MeetingSource.COMMITTEE, MeetingSource.PLENARY):
-                    if self._deadline_expired(deadline_at):
-                        deadline_exceeded = True
-                        break
-                    parameters = {
-                        "DAE_NUM": term,
-                        "CONF_DATE": date_query,
-                    }
-                    if committee and source is MeetingSource.COMMITTEE:
-                        parameters["COMM_NAME"] = committee
-                    fetched_rows, _source_hashes = self._fetch_complete(
-                        DATASET_BY_SOURCE[source], page_size=1000, parameters=parameters
-                    )
-                    api_calls += 1
-                    rows.extend(fetched_rows)
-                if deadline_exceeded:
-                    break
-            subcommittee_parameters: dict[str, str | int] = {"ERACO": f"제{term}대"}
-            if committee:
-                subcommittee_parameters["CMIT_NM"] = committee
-            if not self._deadline_expired(deadline_at):
-                subcommittee_rows, _subcommittee_hashes = self._fetch_complete(
-                    DATASET_BY_SOURCE[MeetingSource.SUBCOMMITTEE],
-                    page_size=1000,
-                    parameters=subcommittee_parameters,
-                )
+                (subcommittee_rows,) = subcommittee_list.result()
+            if subcommittee_rows is not None:
                 api_calls += 1
                 # These rows carry no topic filter, so they keep the original window.
                 rows.extend(_filter_meeting_rows_by_scope(subcommittee_rows, scope, queried_months))
-            else:
-                deadline_exceeded = True
+            deadline_exceeded = deadline_exceeded or self._deadline_expired(deadline_at)
         rows = _filter_meeting_rows_by_scope(rows, scope, effective_queried_months)
         candidates = distinct_minutes_rows(tuple(rows))
         focus_terms = scope.get("agenda_terms") or []
@@ -1550,16 +1611,21 @@ class LiveAssemblyServices:
             reverse=True,
         )
         meeting_repository = MeetingRepository(self.database)
-        for row in candidates:
-            try:
-                source_url = OpenAssemblyPipeline.minutes_url(row)
-                row_hash = hashlib.sha256(repr(sorted(row.items())).encode()).hexdigest()
-                meeting_repository.save(
-                    meeting_from_open_assembly_row(row, source_hash=row_hash, source_url=source_url)
-                )
-            except (TypeError, ValueError):
-                continue
+        with transaction(self.database.connection):
+            for row in candidates:
+                try:
+                    source_url = OpenAssemblyPipeline.minutes_url(row)
+                    row_hash = hashlib.sha256(repr(sorted(row.items())).encode()).hexdigest()
+                    meeting_repository.save(
+                        meeting_from_open_assembly_row(
+                            row, source_hash=row_hash, source_url=source_url
+                        )
+                    )
+                except (TypeError, ValueError):
+                    continue
         self._latest_meeting_inventory = _meeting_inventory(self.database, candidates)
+        candidates_at = time.perf_counter()
+        elapsed_seconds = {"meeting_search": round(candidates_at - started_at, 1)}
         if not ingest_minutes:
             self.last_refresh = {
                 "meeting_api_calls": api_calls,
@@ -1578,6 +1644,7 @@ class LiveAssemblyServices:
                 "candidate_offset": 0,
                 "next_minutes_offset": None,
                 "has_more": False,
+                "elapsed_seconds": elapsed_seconds,
             }
             return
         ingested = 0
@@ -1608,33 +1675,40 @@ class LiveAssemblyServices:
             for item in self._latest_meeting_inventory
             if item.get("current_parser_complete") is True
         }
-        for row in window:
-            if self._deadline_expired(deadline_at):
-                deadline_exceeded = True
-                break
-            attempted += 1
-            try:
-                official_url = OpenAssemblyPipeline.minutes_url(row)
-            except ValueError:
-                official_url = ""
-            if official_url and official_url in cached_current_urls:
-                cache_reused += 1
-                self._minutes_failed_urls.discard(official_url)
-                continue
-            try:
-                self.pipeline.sync(row)
-            except (OSError, RuntimeError, ValueError):
-                failures += 1
+
+        def download(row: dict[str, Any]) -> FetchedMinutes | None:
+            return None if self._deadline_expired(deadline_at) else self.pipeline.fetch(row)
+
+        # Downloads take most of the time and do not depend on each other. Storing stays on
+        # this thread and in ranked order, so the same question gives the same answer.
+        unread = [row for row in window if _optional_minutes_url(row) not in cached_current_urls]
+        with started([partial(download, row) for row in unread]) as downloads:
+            waiting = iter(downloads)
+            for row in window:
+                official_url = _optional_minutes_url(row)
+                if official_url in cached_current_urls:
+                    attempted += 1
+                    cache_reused += 1
+                    self._minutes_failed_urls.discard(official_url or "")
+                    continue
+                try:
+                    fetched = next(waiting).result()
+                    if fetched is not None:
+                        self.pipeline.store(row, fetched)
+                except (OSError, RuntimeError, ValueError):
+                    attempted += 1
+                    failures += 1
+                    if official_url:
+                        self._minutes_failed_urls.add(official_url)
+                    continue
+                if fetched is None:
+                    deadline_exceeded = True
+                    break
+                attempted += 1
                 if official_url:
-                    self._minutes_failed_urls.add(official_url)
-                deadline_exceeded = deadline_exceeded or self._deadline_expired(deadline_at)
-                continue
-            if official_url:
-                self._minutes_failed_urls.discard(official_url)
-            ingested += 1
-            deadline_exceeded = deadline_exceeded or self._deadline_expired(deadline_at)
-            if deadline_exceeded:
-                break
+                    self._minutes_failed_urls.discard(official_url)
+                ingested += 1
+        deadline_exceeded = deadline_exceeded or self._deadline_expired(deadline_at)
         self._latest_meeting_inventory = _meeting_inventory(self.database, candidates)
         next_offset = candidate_offset + attempted
         has_more = next_offset < len(candidates)
@@ -1675,6 +1749,10 @@ class LiveAssemblyServices:
             "candidate_offset": candidate_offset,
             "next_minutes_offset": next_offset if has_more else None,
             "has_more": has_more,
+            "elapsed_seconds": {
+                **elapsed_seconds,
+                "minutes": round(time.perf_counter() - candidates_at, 1),
+            },
         }
 
     def _months_for_query(

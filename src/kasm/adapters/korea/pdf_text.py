@@ -8,6 +8,8 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from kasm.core.files import write_atomically
+
 FallbackExtractor = Callable[[Path], str]
 
 _TITLE_LINE = re.compile(r"(?m)^제\s*\d+\s*회\s*국\s*회\s*$")
@@ -78,7 +80,7 @@ def extract_pdf_text(
         raise RuntimeError(f"Python PDF extraction failed: {exc}") from exc
     if not extracted.strip():
         raise RuntimeError("Python PDF extraction returned no text")
-    text_path.write_text(extracted, encoding="utf-8")
+    write_atomically(text_path, extracted.encode("utf-8"))
 
 
 class _WorkerFailed(RuntimeError):
@@ -172,7 +174,7 @@ def _worker_main(arguments: list[str]) -> int:
         extracted = extractors[arguments[0]](pdf_path)
         if not extracted.strip():
             return 1
-        text_path.write_text(extracted, encoding="utf-8")
+        write_atomically(text_path, extracted.encode("utf-8"))
     except Exception as exc:  # pragma: no cover - surfaced by parent process
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

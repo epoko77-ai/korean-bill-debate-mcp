@@ -18,6 +18,7 @@ from kasm.storage.repositories import (
     MeetingRepository,
     SpeechRelationRepository,
     SpeechRepository,
+    transaction,
 )
 
 from .normalizer import normalize_text
@@ -177,7 +178,7 @@ class OpenAssemblyIngestor:
                     parser_version=item.parser_version,
                 )
             )
-        with self.connection:
+        with transaction(self.connection):
             self.meetings.save(meeting)
             self.connection.execute(
                 "DELETE FROM meeting_agendas WHERE meeting_id = ?", (meeting.id,)
@@ -190,14 +191,14 @@ class OpenAssemblyIngestor:
                 self.relations.save(relation)
             for bill in agenda_bills:
                 self.bills.save_if_absent(bill)
-        # Bill-first and minutes-first refresh orders produce the same graph.
-        from .bills import rebuild_speech_bill_links
+            # Bill-first and minutes-first refresh orders produce the same graph.
+            from .bills import rebuild_speech_bill_links
 
-        rebuild_speech_bill_links(
-            self.connection,
-            speech_ids=(speech.id for speech in speeches),
-            bill_ids=(bill.id for bill in agenda_bills),
-        )
+            rebuild_speech_bill_links(
+                self.connection,
+                speech_ids=(speech.id for speech in speeches),
+                bill_ids=(bill.id for bill in agenda_bills),
+            )
         return IngestionResult(
             meeting,
             len(speeches),
