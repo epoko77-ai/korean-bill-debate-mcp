@@ -330,4 +330,3 @@ def test_a_refused_request_is_not_repeated(monkeypatch) -> None:
     with pytest.raises(AssemblyApiError, match="403"):
         AssemblyOpenApiClient("key", opener=opener).fetch_page("dataset")
     assert len(calls) == 1
-
