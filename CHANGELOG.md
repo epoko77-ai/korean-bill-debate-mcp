@@ -11,6 +11,13 @@
   above long agendas that only list it, and rank bills by how rare the matched title word is.
 - Let the official row count decide which literal words are too broad to page through.
 - Disclose subject words that no selected bill or speech contains as a `subject_term_unmatched` gap.
+- When no date was asked for and recent agenda titles do not name the subject, read the agenda
+  titles of the whole Assembly term instead of only the current year.
+- Send each fact once in a bounded answer: citations no longer restate their row, turns no longer
+  restate their thread, and unread candidate meetings are listed by date and committee. The text
+  `text` that the brief already quotes in full is replaced by a `quoted_in_answer_brief` marker. Answers
+  below 48 KiB keep their previous shape. The text copy of every tool result is no longer indented, and tools declare the result size that Claude
+  Code may show inline.
 
 ### Fixed
 
@@ -21,6 +28,14 @@
 - A bill number written inside a sentence always reaches the selected bills.
 - Speech and bill search match Korean words with endings or compounds attached ("노동을", "노동자",
   "배달플랫폼"); speech evidence is matched on the subject and not on words such as "정도" or "문제".
+- Reviewed abbreviations now reach the official titles that never contain them: 의대, 종부세, 공수처,
+  방통위, 국정원, 김영란법, 중대재해처벌법, 노란봉투법 and 단통법 found no bill at all before.
+- A bill that only a committee has dealt with is no longer reported as processed. The committee date
+  was shown as the final processing date of a pending bill.
+- Questions about a government answer rank ministers, officials and sworn witnesses first, and
+  remarks that only run the sitting ("상정합니다") rank last.
+- Long answers give up internal candidate lists and repeated excerpts before any bill.
+- "의대 정원" no longer returns 수목원·정원 (garden) bills and speeches.
 - Standing committees missing from the registry, including 교육위원회, are recognised by name.
 
 ## [1.1.2] - 2026-07-20

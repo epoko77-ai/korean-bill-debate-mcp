@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
-TERMINOLOGY_VERSION: Final = "2026.07.1"
+TERMINOLOGY_VERSION: Final = "2026.12.1"
 MAX_TERMINOLOGY_INPUT_CHARS: Final = 1_000
 MAX_TERMINOLOGY_EXPANSIONS: Final = 64
 
@@ -50,6 +50,9 @@ class TerminologyConcept:
     category: TermCategory
     equivalents: tuple[str, ...] = ()
     related: tuple[str, ...] = ()
+    # Words of this concept that mean something else on their own: 정원 is a quota in
+    # "의대 정원" but a garden in "수목원·정원의 조성 및 진흥에 관한 법률".
+    bound_words: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +223,26 @@ class TerminologyRegistry:
             return value
         return concept.canonical
 
+    def surfaces(self, term: str) -> tuple[str, ...]:
+        """Return *term* and the reviewed Korean surfaces of the same concept."""
+
+        concept = self._by_id.get(self._surface_owner.get(_surface_key(term), ""))
+        if concept is None:
+            return (term,)
+        korean = (
+            surface
+            for surface in (concept.canonical, *concept.equivalents)
+            if re.search(r"[가-힣]", surface)
+        )
+        return _distinct((term, *korean))
+
+    def bound_words(self, text: str) -> frozenset[str]:
+        """Return words of *text* that must not be searched apart from their concept."""
+
+        return frozenset(
+            word for match in self._detect(text) for word in match.concept.bound_words
+        )
+
     def canonicalize_committee(self, value: str | None) -> str | None:
         """Return a full committee name only for a reviewed equivalent alias."""
 
@@ -287,7 +310,14 @@ def _surface_pattern(surface: str) -> re.Pattern[str]:
     if not parts:
         return re.compile(r"(?!x)x")
     body = r"[\s._·()/\-]*".join(re.escape(part) for part in parts)
-    prefix = r"(?<![a-z0-9])" if parts[0][0].isascii() else ""
+    if parts[0][0].isascii():
+        prefix = r"(?<![a-z0-9])"
+    elif len(parts) == 1 and len(parts[0]) <= 3:
+        # A short alias also occurs inside longer words: 의대 in 협의대상, and
+        # 노조법 in 교원노조법, which is a different statute.
+        prefix = r"(?<![가-힣])"
+    else:
+        prefix = ""
     suffix = r"(?![a-z0-9])" if parts[-1][-1].isascii() else ""
     return re.compile(prefix + body + suffix, re.IGNORECASE)
 
@@ -500,6 +530,84 @@ _CONCEPTS: Final = (
         TermCategory.ISSUE,
         ("플랫폼 노동자", "platform worker", "platform workers"),
         ("platform_labor",),
+    ),
+    # Everyday abbreviations. Official bill titles use only the canonical form, so
+    # searching the abbreviation alone finds no bill at all.
+    TerminologyConcept(
+        "medical_school",
+        "의과대학",
+        TermCategory.ISSUE,
+        ("의대",),
+    ),
+    TerminologyConcept(
+        "medical_school_quota",
+        "의대 정원",
+        TermCategory.ISSUE,
+        ("의과대학 정원", "의대 입학정원", "의대 증원"),
+        ("medical_school",),
+        ("정원", "입학정원"),
+    ),
+    TerminologyConcept(
+        "comprehensive_real_estate_tax",
+        "종합부동산세",
+        TermCategory.ISSUE,
+        ("종부세",),
+    ),
+    TerminologyConcept(
+        "corruption_investigation_office",
+        "고위공직자범죄수사처",
+        TermCategory.ISSUE,
+        ("공수처",),
+    ),
+    TerminologyConcept(
+        "corruption_investigation_office_act",
+        "고위공직자범죄수사처 설치 및 운영에 관한 법률",
+        TermCategory.STATUTE,
+        ("공수처법",),
+        ("corruption_investigation_office",),
+    ),
+    TerminologyConcept(
+        "communications_commission",
+        "방송통신위원회",
+        TermCategory.ISSUE,
+        ("방통위",),
+    ),
+    TerminologyConcept(
+        "communications_commission_act",
+        "방송통신위원회의 설치 및 운영에 관한 법률",
+        TermCategory.STATUTE,
+        ("방통위법", "방통위 설치법", "방송통신위원회법"),
+        ("communications_commission",),
+    ),
+    TerminologyConcept(
+        "national_intelligence_service",
+        "국가정보원",
+        TermCategory.ISSUE,
+        ("국정원",),
+    ),
+    TerminologyConcept(
+        "improper_solicitation_act",
+        "부정청탁 및 금품등 수수의 금지에 관한 법률",
+        TermCategory.STATUTE,
+        ("김영란법", "청탁금지법", "부정청탁금지법"),
+    ),
+    TerminologyConcept(
+        "serious_accidents_act",
+        "중대재해 처벌 등에 관한 법률",
+        TermCategory.STATUTE,
+        ("중대재해처벌법", "중대재해법"),
+    ),
+    TerminologyConcept(
+        "trade_union_act",
+        "노동조합 및 노동관계조정법",
+        TermCategory.STATUTE,
+        ("노란봉투법", "노조법", "노동조합법"),
+    ),
+    TerminologyConcept(
+        "handset_distribution_act",
+        "이동통신단말장치 유통구조 개선에 관한 법률",
+        TermCategory.STATUTE,
+        ("단통법", "단말기유통법"),
     ),
 )
 

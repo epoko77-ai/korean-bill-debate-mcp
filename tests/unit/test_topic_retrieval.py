@@ -2,27 +2,43 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
-from kasm.adapters.korea.bills import BILL_DATASET, ingest_bill_rows
+from kasm.adapters.korea.bills import (
+    BILL_DATASET,
+    bill_from_open_assembly_row,
+    ingest_bill_rows,
+)
 from kasm.adapters.korea.client import ApiPage
 from kasm.adapters.korea.sources import DATASET_BY_SOURCE, MeetingSource
-from kasm.app import LocalServices, _subject_terms, infer_issue_committee
+from kasm.app import (
+    LocalServices,
+    _is_answering_official,
+    _is_procedural,
+    _subject_terms,
+    infer_issue_committee,
+)
 from kasm.core.answer_brief import build_answer_brief
 from kasm.core.models import Bill
+from kasm.core.response_budget import enforce_bounded_response_budget
+from kasm.core.transport_projection import compact_answer_transport
 from kasm.live import (
     LiveAssemblyServices,
     _agenda_focus,
     _agenda_terms,
     _bill_queries,
+    _lead_subject_missing,
     _research_pagination,
     _unmatched_subject_terms,
 )
 from kasm.research.proposers import ProposerQueryScope, extract_proposer_query_scope
+from kasm.research.relevance import RelevanceCriteria, evaluate_candidate
 from kasm.search.lexical import fts_match_expression
+from kasm.search.terminology import LEGAL_TERMINOLOGY
 from kasm.storage.database import Database
 from kasm.storage.repositories import BillRepository
 
@@ -369,3 +385,214 @@ def test_full_scan_remains_the_fallback_without_a_matching_agenda(tmp_path) -> N
 
     assert refresh["meeting_candidates"] == 1
     assert "candidate_basis" not in refresh["temporal_scope"]
+
+
+@pytest.mark.parametrize(
+    ("query", "title"),
+    [
+        ("종부세 완화 법안", "종합부동산세법 일부개정법률안"),
+        ("김영란법 개정안 논의", "부정청탁 및 금품등 수수의 금지에 관한 법률 일부개정법률안"),
+        ("중대재해처벌법 유예 논의", "중대재해 처벌 등에 관한 법률 일부개정법률안"),
+        ("노란봉투법 소위 논의", "노동조합 및 노동관계조정법 일부개정법률안"),
+        ("공수처 폐지 법안", "고위공직자범죄수사처 설치 및 운영에 관한 법률 폐지법률안"),
+        ("방통위 개편 법안", "방송통신위원회의 설치 및 운영에 관한 법률 일부개정법률안"),
+        ("국정원 예산 법안", "국가정보원법 일부개정법률안"),
+    ],
+)
+def test_abbreviations_search_the_official_title(query: str, title: str) -> None:
+    assert any(term in title for term in _bill_queries(query))
+    criteria = RelevanceCriteria.from_query(query)
+    assert evaluate_candidate({"id": "b", "name": title}, criteria).relevant
+
+
+@pytest.mark.parametrize("text", ["협의대상 확대 법안", "교원노조법 개정안"])
+def test_a_short_alias_is_not_read_inside_a_longer_word(text: str) -> None:
+    assert LEGAL_TERMINOLOGY.expand(text).expansions == ()
+
+
+def test_a_medical_school_quota_is_not_a_garden() -> None:
+    query = "의대 정원 증원에 대한 정부 답변"
+    criteria = RelevanceCriteria.from_query(query)
+    garden = {"id": "garden", "name": "수목원·정원의 조성 및 진흥에 관한 법률 일부개정법률안"}
+    school = {"id": "school", "name": "국립목포대학교 의과대학 설치에 관한 특별법안"}
+
+    assert _agenda_terms(query) == ["의과대학", "의대"]
+    assert not evaluate_candidate(garden, criteria).relevant
+    assert evaluate_candidate(school, criteria).relevant
+    # On its own the word keeps its ordinary meaning.
+    assert "정원" in _agenda_terms("정원 진흥 법안")
+
+
+def test_an_agenda_item_joining_the_asked_words_ranks_first() -> None:
+    hearing = {"agenda_text": "2. 의대 정원 증원에 따른 의과대학 교육 점검 연석 청문회"}
+    listing = {"agenda_text": "1. 의과대학 설치 특별법안\n2. 공공의대 법안\n3. 의대생 청원"}
+
+    focus = [_agenda_focus(row, ["의과대학", "의대"], {"정원"}) for row in (hearing, listing)]
+    assert focus[0] > focus[1]
+
+
+def test_the_term_is_read_only_when_the_recent_window_misses_the_subject() -> None:
+    query = "의대 정원 증원에 대한 정부 답변"
+    terms = _agenda_terms(query)
+
+    assert _lead_subject_missing(query, terms, [])
+    assert _lead_subject_missing(query, terms, [{"SUB_NAME": "수목원·정원 법률안"}])
+    assert not _lead_subject_missing(query, terms, [{"SUB_NAME": "의과대학 설치 특별법안"}])
+    assert not _lead_subject_missing("2219564번 의안 논의", ["2219564"], [])
+
+
+def test_transport_projection_removes_only_restated_values() -> None:
+    citation = {
+        "official_url": "https://record.example/1",
+        "source_locator": "https://record.example/1:10-20",
+        "speaker": "김의원",
+        "date": "2026-11-25",
+        "meeting": "제1차 소위원회",
+    }
+    turn = {
+        "speech_id": "s1",
+        "citation": citation,
+        "official_source": citation["official_url"],
+        "source_locator": citation["source_locator"],
+        "speaker": "김의원",
+        "date": "2026-11-25",
+        "meeting": "제1차 소위원회",
+        "organization": None,
+        "text": "발언 원문",
+    }
+    unread = {
+        "meeting_id": "m2",
+        "date": "2026-11-20",
+        "committee": "교육위원회",
+        "title": "제2차 교육위원회",
+        "official_url": "https://record.example/2",
+        "full_text_loaded": False,
+        "speech_count": 0,
+    }
+    thread = {"meeting_id": "m1", "date": "2026-11-25", "meeting": "제1차 소위원회"}
+    payload = {
+        "timeline": [{"date": "2026-11-25"}],
+        "discussion_threads": [{**thread, "turns": [turn]}],
+        "answer_brief": {
+            "processing": {"timeline": [{"date": "2026-11-25"}]},
+            "stages": {"subcommittee": {"evidence": [turn], "meetings": [unread]}},
+        },
+    }
+
+    before = json.dumps(payload, ensure_ascii=False)
+    compact_answer_transport(payload)
+    assert json.dumps(payload, ensure_ascii=False) == before, "short answers keep their shape"
+    compact_answer_transport(payload, threshold=0)
+
+    stage = payload["answer_brief"]["stages"]["subcommittee"]
+    evidence = stage["evidence"][0]
+    assert evidence["text"] == "발언 원문"
+    assert (evidence["speaker"], evidence["date"], evidence["meeting"]) == (
+        "김의원",
+        "2026-11-25",
+        "제1차 소위원회",
+    )
+    assert evidence["citation"] == {
+        "official_url": citation["official_url"],
+        "source_locator": citation["source_locator"],
+    }
+    assert stage["meetings"] == [
+        {
+            "meeting_id": "m2",
+            "date": "2026-11-20",
+            "committee": "교육위원회",
+            "full_text_loaded": False,
+        }
+    ]
+    compact_turn = payload["discussion_threads"][0]["turns"][0]
+    assert compact_turn["text"] == "발언 원문"
+    assert "meeting" not in compact_turn and "date" not in compact_turn
+    assert "timeline" not in payload
+    assert turn["organization"] is None, "the caller's rows must stay untouched"
+
+
+def test_text_quoted_in_the_brief_is_not_sent_twice() -> None:
+    def evidence(speech_id: str, text: str, use: str) -> dict[str, Any]:
+        return {
+            "speech_id": speech_id,
+            "excerpt_verbatim": text,
+            "excerpt_inline_complete": True,
+            "evidence_use": use,
+        }
+
+    long_context = "맥락 " * 200
+    payload: dict[str, Any] = {
+        "answer_brief": {
+            "stages": {
+                "plenary": {
+                    "evidence": [
+                        evidence("s1", "정원을 늘리겠습니다.", "direct_claim_evidence"),
+                        evidence("s2", long_context, "context_only"),
+                    ]
+                }
+            }
+        },
+        "speeches": [
+            {"speech_id": "s1", "text": "정원을\n늘리겠습니다."},
+            {"speech_id": "s2", "text": long_context},
+            {"speech_id": "s3", "text": "인용되지 않은 발언"},
+        ],
+    }
+
+    compact_answer_transport(payload, threshold=0)
+
+    quoted, shortened_later, unquoted = payload["speeches"]
+    assert "text" not in quoted and quoted["quoted_in_answer_brief"] == ["text"]
+    assert shortened_later["text"] == long_context, "the budget may shorten this excerpt"
+    assert unquoted["text"] == "인용되지 않은 발언"
+
+
+def test_answers_rank_above_remarks_that_only_run_the_sitting() -> None:
+    assert _is_procedural("의사일정 제30항 청문회 증인 출석요구의 건을 상정합\n니다.")
+    assert not _is_procedural("의대 정원을 늘려야 한다고 생각합니다.")
+    assert _is_answering_official({"speaker": "증인조규홍", "speaker_role": None})
+    assert _is_answering_official({"speaker": "박동일", "speaker_role": "차관"})
+    assert not _is_answering_official({"speaker": "김윤", "speaker_role": "위원"})
+
+
+def test_bills_outlive_repeated_speeches_and_candidate_lists() -> None:
+    speeches = [{"speech_id": f"s{i}", "text": "발언 " * 600} for i in range(12)]
+    payload: dict[str, Any] = {
+        "bills": [{"bill_no": str(i), "name": f"법안 {i}"} for i in range(5)],
+        "speeches": speeches,
+        "discussion_threads": [
+            {"meeting_id": f"m{i}", "turns": [{"speech_id": f"t{i}", "text": "토론 " * 2000}]}
+            for i in range(8)
+        ],
+        "scope_inventory": {
+            "links": {"items": [{"id": i, "note": "x" * 500} for i in range(100)], "total": 100}
+        },
+    }
+
+    result = enforce_bounded_response_budget(payload)
+
+    assert len(result["bills"]) == 5
+    assert len(result["scope_inventory"]["links"]["items"]) < 100
+    assert result["response_budget"]["final_bytes"] <= 128 * 1024
+
+
+def test_a_committee_result_does_not_make_a_pending_bill_processed() -> None:
+    row = {
+        "BILL_ID": "PRC_1",
+        "BILL_NO": "2212801",
+        "BILL_NAME": "예시법 일부개정법률안",
+        "AGE": "22",
+        "CMT_PROC_DT": "2025-09-24",
+        "CMT_PROC_RESULT_CD": "대안반영폐기",
+        "LAW_PROC_DT": "2025-10-01",
+        "LAW_PROC_RESULT_CD": "수정가결",
+    }
+
+    pending = bill_from_open_assembly_row(row, source_hash="h")
+    final = bill_from_open_assembly_row(
+        {**row, "PROC_RESULT": "원안가결", "PROC_DT": "2025-10-26"}, source_hash="h"
+    )
+
+    assert (pending.process_result, pending.processed_at) == (None, None)
+    assert final.process_result == "원안가결"
+    assert str(final.processed_at) == "2025-10-26"
