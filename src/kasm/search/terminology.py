@@ -867,3 +867,20 @@ __all__ = [
     "TerminologyExpansion",
     "TerminologyRegistry",
 ]
+
+# Committees renamed during the 22nd Assembly. The official minutes keep the name a
+# committee had on the day it met, so either name alone finds half of the meetings.
+_RENAMED_COMMITTEES: Final = (
+    ("환경노동위원회", "기후에너지환경노동위원회"),
+    ("기획재정위원회", "재정경제기획위원회"),
+    ("여성가족위원회", "성평등가족위원회"),
+)
+
+
+def committee_names(name: str) -> tuple[str, ...]:
+    """Return every official name of the committee called *name*, starting with *name*."""
+
+    for names in _RENAMED_COMMITTEES:
+        if name in names:
+            return (name, *(other for other in names if other != name))
+    return (name,)

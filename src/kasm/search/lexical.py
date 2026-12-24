@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from .filters import SearchFilters
+from .terminology import committee_names
 
 WORDS = re.compile(r"[\w가-힣]+", re.UNICODE)
 _HANGUL_WORD = re.compile(r"[가-힣]{2,}")
@@ -138,8 +139,9 @@ def _filter_clauses(filters: SearchFilters) -> tuple[list[str], list[Any]]:
             clauses.append(clause)
             parameters.append(values[key])
     if filters.committee is not None:
-        clauses.append("(m.committee_id = ? OR m.committee_name_ko LIKE ?)")
-        parameters.extend([filters.committee, f"%{filters.committee}%"])
+        names = committee_names(filters.committee)
+        clauses.append(f"(m.committee_id = ?{' OR m.committee_name_ko LIKE ?' * len(names)})")
+        parameters.extend([filters.committee, *(f"%{name}%" for name in names)])
     if filters.speaker is not None:
         clauses.append("s.speaker_name LIKE ?")
         parameters.append(f"%{filters.speaker}%")

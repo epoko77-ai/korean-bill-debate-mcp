@@ -33,6 +33,7 @@ from kasm.search.terminology import (
     TermCategory,
     TermExpansion,
     TermRelation,
+    committee_names,
 )
 
 _BILL_NUMBER = re.compile(r"(?<!\d)\d{7}(?!\d)")
@@ -66,6 +67,8 @@ _GENERIC_TERMS: Final = frozenset(
         "대책",
         "대해",
         "대한",
+        "관한",
+        "위한",
         "문서",
         "방안",
         "발언",
@@ -914,7 +917,11 @@ def _matching_committee(candidate: Mapping[str, object], requested: Sequence[str
         for field in _COMMITTEE_FIELDS
         if (normalized := _normalize_committee(_string(candidate.get(field))))
     )
-    scopes = tuple(_normalize_committee(value) for value in requested)
+    scopes = tuple(
+        _normalize_committee(name)
+        for value in requested
+        for name in committee_names(LEGAL_TERMINOLOGY.canonicalize_committee(value) or value)
+    )
     for scope in scopes:
         for value in candidates:
             if scope == value or scope in value or value in scope:

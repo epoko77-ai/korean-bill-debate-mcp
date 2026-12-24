@@ -521,3 +521,15 @@ def test_subcommittee_only_evidence_uses_both_official_subcommittee_sources() ->
         }
         for item in plan.planned_partitions
     )
+
+
+def test_a_renamed_committee_is_partitioned_under_both_names() -> None:
+    plan = _plan("2025-09-01부터 2025-12-31까지 환경노동위원회의 채용절차 회의록")
+
+    names = {
+        item.partition.parameters_dict().get("COMM_NAME")
+        for item in plan.planned_partitions
+        if item.source is OfficialSourceKind.COMMITTEE_MINUTES
+    }
+
+    assert names == {"환경노동위원회", "기후에너지환경노동위원회"}

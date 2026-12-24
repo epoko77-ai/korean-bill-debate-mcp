@@ -46,11 +46,16 @@
 
 ### Fixed
 
+- Exhaustive research no longer treats 관한 and 위한 as subjects. A question with the full title of a
+  law ("... 공정화에 관한 법률") matched every law with such a title.
 - `get_speech` and `get_speech_context` open a remark on a server that has not read its minutes. A
   hosted request that reached another instance answered "Speech not found".
 - Subcommittee sittings of unrelated committees are no longer candidates when an agenda names the
-  subject. "채용절차법" reported 34 unread meetings; there were two.
-- When the best meetings say nothing on the subject, up to two more windows are read in the same
+  subject.
+- Committees renamed during the 22nd Assembly are searched under both names. A bill lists only the
+  new name of its committee, so questions on labor, finance or gender equality missed every meeting
+  held under the old one: 채용절차법 found four meetings of eight. Exhaustive research does the same.
+- When the best meetings say nothing on the subject, up to three more windows are read in the same
   request, and an answer without remarks says how many minutes were read.
 - Remarks that share only a word such as "개정" with the question are no longer counted as omitted
   evidence. On a hosted server most of them came from other people's questions.
