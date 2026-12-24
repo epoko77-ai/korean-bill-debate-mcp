@@ -13,10 +13,11 @@
 - Disclose subject words that no selected bill or speech contains as a `subject_term_unmatched` gap.
 - When no date was asked for and recent agenda titles do not name the subject, read the agenda
   titles of the whole Assembly term instead of only the current year.
-- Send each fact once in a bounded answer: citations no longer restate their row, turns no longer
-  restate their thread, and unread candidate meetings are listed by date and committee. The text
-  `text` that the brief already quotes in full is replaced by a `quoted_in_answer_brief` marker. Answers
-  below 48 KiB keep their previous shape. The text copy of every tool result is no longer indented, and tools declare the result size that Claude
+- Send each fact once in a bounded answer above 48 KiB: citations no longer restate their row, turns
+  no longer restate their thread, and unread candidate meetings are listed by date and committee. A
+  speech that the brief already quotes in full carries a `quoted_in_answer_brief` marker instead of
+  its `text`. Shorter answers keep their previous shape.
+- The text copy of a tool result is no longer indented, and tools declare the result size that Claude
   Code may show inline.
 
 ### Fixed
