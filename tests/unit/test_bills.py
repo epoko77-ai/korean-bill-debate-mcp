@@ -60,7 +60,7 @@ def test_bill_tools_work_over_a_synthetic_local_fixture() -> None:
     status = tools.get_bill_status("2200001")
     assert status["status"] == "계류"
     assert status["is_pending"] is True
-    graph = tools.explore_issue("인공지능")
+    graph = tools.explore_issue("인공지능", detail="audit")
     assert graph["bills"] and graph["speeches"]
     assert graph["discussion_threads"][0]["turns"]
     assert "김미래" in graph["discussion_threads"][0]["participants"]
@@ -68,29 +68,34 @@ def test_bill_tools_work_over_a_synthetic_local_fixture() -> None:
 
 
 def test_issue_discovers_bill_through_linked_speech_when_query_does_not_match_title() -> None:
-    graph = KasmTools(create_services()).explore_issue("해외 기반 모델 의존")
+    graph = KasmTools(create_services()).explore_issue("해외 기반 모델 의존", detail="audit")
     assert graph["bills"][0]["bill_no"] == "2200001"
     assert graph["bills"][0]["linked_by"] == "AGENDA_MATCH"
 
 
 def test_issue_limit_is_core_first_and_complete_cache_map_remains_visible() -> None:
-    graph = KasmTools(create_services()).explore_issue("인공지능", limit=1)
+    graph = KasmTools(create_services()).explore_issue("인공지능", limit=1, detail="audit")
 
-    assert len(graph["speeches"]) == 1
+    # One bill was asked for; that does not cap the remarks that argue something.
+    assert len(graph["bills"]) == 1
+    assert len(graph["speeches"]) == 3
     inventory = graph["scope_inventory"]
     assert inventory["speech_candidates"]["complete"] is True
     assert inventory["speech_candidates"]["total"] == 3
     assert len(inventory["speech_candidates"]["items"]) == 3
     assert inventory["selected_for_synthesis"]["selection_limit"] == 1
-    assert inventory["selected_for_synthesis"]["speech_selection_complete"] is False
+    assert inventory["selected_for_synthesis"]["speech_selection_complete"] is True
     assert inventory["cache_scope"]["official_source_complete"] is False
 
 
 def test_issue_core_does_not_backfill_weak_speeches_to_reach_limit() -> None:
-    graph = KasmTools(create_services()).explore_issue("해외 기반 모델 의존", limit=3)
+    graph = KasmTools(create_services()).explore_issue(
+        "해외 기반 모델 의존", limit=3, detail="audit"
+    )
 
     assert [speech["speaker"] for speech in graph["speeches"]] == ["김미래"]
-    assert graph["scope_inventory"]["speech_candidates"]["total"] == 2
+    # The other speech shares one word with the question, which makes it no omitted evidence.
+    assert graph["scope_inventory"]["speech_candidates"]["total"] == 1
     assert graph["scope_inventory"]["selected_for_synthesis"]["speech_count"] == 1
 
 
@@ -135,6 +140,7 @@ def test_broad_issue_keeps_noisy_bill_in_map_but_selects_reviewed_statute() -> N
     graph = KasmTools(services).explore_issue(
         "2026년 7월 검찰 보완수사권 폐지 관련 법안과 의원 의견",
         limit=10,
+        detail="audit",
     )
 
     assert [bill["bill_no"] for bill in graph["bills"]] == ["2299002"]
@@ -310,7 +316,7 @@ def test_explicit_bill_number_can_never_be_replaced_by_a_fuzzy_bill() -> None:
     catalog = ConfusedCatalog()
     graph = KasmTools(
         ServiceContext(search=catalog, repository=catalog, catalog=catalog)  # type: ignore[arg-type]
-    ).explore_issue("의안번호 2219564 보완수사권 쟁점")
+    ).explore_issue("의안번호 2219564 보완수사권 쟁점", detail="audit")
 
     assert [bill["bill_no"] for bill in graph["bills"]] == ["2219564"]
     assert graph["bills"][0]["name"] == "형사소송법 일부개정법률안"

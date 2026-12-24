@@ -42,6 +42,7 @@ def build_answer_brief(
     payload: Mapping[str, Any],
     *,
     requested_stages: Iterable[str] = (),
+    per_stage: int = _MAX_EVIDENCE_PER_STAGE,
 ) -> dict[str, Any]:
     """Return a deterministic synthesis contract without adding semantic claims."""
 
@@ -83,8 +84,8 @@ def build_answer_brief(
         stage_coverage = _mapping(coverage_stages.get(stage))
         direct = _dedupe_evidence(direct_by_stage.get(stage, []))
         context = _dedupe_evidence(context_by_stage.get(stage, []))
-        evidence = direct[:_MAX_EVIDENCE_PER_STAGE]
-        evidence += _nearest_context(context, direct, _MAX_EVIDENCE_PER_STAGE - len(evidence))
+        evidence = direct[:per_stage]
+        evidence += _nearest_context(context, direct, per_stage - len(evidence))
         all_direct_ids = _evidence_ids(direct, use="direct_claim_evidence")
         returned_direct_ids = {
             value for value in _evidence_ids(evidence, use="direct_claim_evidence") if value

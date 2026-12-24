@@ -63,7 +63,7 @@ def run_workspace_research(
                     os.getenv("KBD_WORKSPACE_MAX_MINUTES_PER_REQUEST", "20")
                 ),
             )
-            research = KasmTools(services).explore_issue(query, limit=50)
+            research = KasmTools(services).explore_issue(query, limit=50, detail="audit")
             validation = research.get("bill_number_validation")
             if isinstance(validation, dict) and validation.get("exact_match") is not True:
                 raise WorkspaceError(

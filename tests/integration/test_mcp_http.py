@@ -223,8 +223,8 @@ async def exercise_durable_research_tool_surface() -> None:
         )
         assert not bounded.isError
         assert bounded.structuredContent is not None
-        assert bounded.structuredContent["research_mode"] == "bounded_live"
-        assert bounded.structuredContent["requested_limit"] == 5
+        assert "research_id" not in bounded.structuredContent
+        assert "answer_guide" in bounded.structuredContent
 
         exhaustive = await session.call_tool(
             "explore_issue",

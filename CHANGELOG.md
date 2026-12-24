@@ -4,6 +4,16 @@
 
 ### Changed
 
+- `explore_issue` answers in 2,000-10,000 characters instead of 50,000-90,000. The new default,
+  `detail="standard"`, holds the bills, up to 12 leading remarks grouped by meeting with their
+  official links, what was checked and what was not, and a list of the other remarks. `detail="full"`
+  returns up to 48 remarks, and `detail="audit"` returns the previous payload. **Clients that read
+  `answer_brief` or the raw arrays must now ask for `detail="audit"`.**
+- The server instructions and the `explore_issue` description no longer demand two sentences per
+  remark and every remark in the answer. They ask for a conclusion, the points at issue with short
+  quotes and links, and the limits, in a readable length.
+- `limit` is the number of bills. It no longer caps the remarks, so "법안 5개" does not reduce the
+  evidence to five remarks. The default is 10.
 - Find candidate meetings through the official agenda-title filter (`SUB_NAME`) instead of reading
   every agenda item of every committee. The full scan remains the fallback when no agenda title
   names the topic, and an agenda-title selection is never reported as a complete scope.
@@ -36,6 +46,14 @@
 
 ### Fixed
 
+- `get_speech` and `get_speech_context` open a remark on a server that has not read its minutes. A
+  hosted request that reached another instance answered "Speech not found".
+- Subcommittee sittings of unrelated committees are no longer candidates when an agenda names the
+  subject. "채용절차법" reported 34 unread meetings; there were two.
+- When the best meetings say nothing on the subject, up to two more windows are read in the same
+  request, and an answer without remarks says how many minutes were read.
+- Remarks that share only a word such as "개정" with the question are no longer counted as omitted
+  evidence. On a hosted server most of them came from other people's questions.
 - The attendance list, voting rolls and reports printed after the closing note are no longer part of
   the last remark. They could be quoted as the words of the chair, and bills that were only listed
   there were linked to that remark. Cached minutes are read again once.

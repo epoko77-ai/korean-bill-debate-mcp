@@ -335,13 +335,11 @@ def test_start_research_reroutes_non_exhaustive_named_committee_summary() -> Non
     assert backend.start_call is None
     assert backend.bounded_call == (
         "인공지능 입법 지연",
-        {"limit": 20, "date_from": "2026-01-01", "committee": "정무위원회"},
+        {"limit": 10, "date_from": "2026-01-01", "committee": "정무위원회"},
     )
-    assert receipt["research_mode"] == "bounded_live"
-    assert receipt["compatibility"]["rerouted_to"] == "explore_issue"
-    assert receipt["compatibility"]["reason"] == "ordinary_bounded_request"
-    assert receipt["comprehensive_answer_allowed"] is False
-    assert receipt["next_action"]["tool"] is None
+    assert "research_id" not in receipt
+    assert receipt["searched_as"] == "인공지능 입법 지연"
+    assert receipt["limits"][0].startswith("전수조사가 아니라")
 
 
 def test_start_research_cannot_turn_explicit_five_item_request_into_exhaustive_job() -> None:
@@ -356,10 +354,8 @@ def test_start_research_cannot_turn_explicit_five_item_request_into_exhaustive_j
     assert backend.start_call is None
     assert backend.bounded_call is not None
     assert backend.bounded_call[1]["limit"] == 5
-    assert result["research_mode"] == "bounded_live"
-    assert result["compatibility"]["entrypoint"] == "start_research"
-    assert result["compatibility"]["rerouted_to"] == "explore_issue"
-    assert result["compatibility"]["reason"] == "explicit_bounded_result_count"
+    assert "research_id" not in result
+    assert result["limits"][0].startswith("전수조사가 아니라")
 
 
 def test_incident_start_research_call_executes_one_bounded_call_without_recursion() -> None:
@@ -375,13 +371,16 @@ def test_incident_start_research_call_executes_one_bounded_call_without_recursio
     )
 
     assert backend.start_call is None
-    assert backend.bounded_call == (query, {"limit": 20})
+    assert backend.bounded_call == (query, {"limit": 10})
+    assert [row["stage"] for row in result["checked"]] == ["소위원회", "상임위원회", "본회의"]
+
+    result = tools.explore_issue(query, detail="audit")
     assert result["requested_stages"] == [
         "subcommittee",
         "standing_committee",
         "plenary",
     ]
-    assert result["compatibility"]["reason"] == "bounded_stage_summary"
+    assert result["compatibility"]["routing_reason"] == "bounded_stage_summary"
     assert result["next_action"]["tool"] is None
     assert "supplemental_excerpts" in result["answer_scope"]["instruction"]
     assert result["answer_brief"]["synthesis_contract"][
@@ -409,14 +408,15 @@ def test_incident_start_research_call_executes_one_bounded_call_without_recursio
     assert actual_bytes <= result["response_budget"]["max_bytes"]
 
 
-def test_explore_issue_description_frontloads_detailed_coverage_contract() -> None:
+def test_explore_issue_description_is_short_and_explains_the_detail_levels() -> None:
     description = KasmTools.explore_issue.__doc__ or ""
-    head = description[:900]
 
-    assert "mandatory_coverage" in head
-    assert "소위·상임위·본회의" in head
-    assert "supplemental_excerpts" in head
-    assert "미완성 답변" in head
+    assert len(description) < 1_200
+    for level in ("standard", "full", "audit"):
+        assert f'"{level}"' in description
+    # Every client pays for these words in every session, and they used to demand long answers.
+    assert "축약하지" not in description
+    assert "미완성 답변" not in description
 
 
 def test_budget_disabled_named_measure_preserves_legacy_raw_evidence_arrays() -> None:
@@ -488,7 +488,7 @@ def test_budget_disabled_named_measure_preserves_legacy_raw_evidence_arrays() ->
         enforce_transport_budget=False,
     )
 
-    result = tools.explore_issue("닥터나우 금지법 본회의 논의를 정리해줘")
+    result = tools.explore_issue("닥터나우 금지법 본회의 논의를 정리해줘", detail="audit")
 
     assert [item["speech_id"] for item in result["speeches"]] == ["plenary-lee"]
     assert result["discussion_threads"][0]["turns"][0]["speech_id"] == "plenary-lee"
@@ -498,7 +498,7 @@ def test_budget_disabled_named_measure_preserves_legacy_raw_evidence_arrays() ->
 def test_explore_issue_uses_bounded_live_workflow_and_honors_limit() -> None:
     tools, backend = research_tools()
 
-    receipt = tools.explore_issue("최근 AI 입법", limit=1, minutes_offset=99)
+    receipt = tools.explore_issue("최근 AI 입법", limit=1, minutes_offset=99, detail="audit")
 
     assert backend.start_call is None
     assert backend.bounded_call is not None

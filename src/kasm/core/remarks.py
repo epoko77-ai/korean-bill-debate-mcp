@@ -29,9 +29,13 @@ _MAX_PROCEDURAL_CHARS: Final = 600
 _MAX_FRAGMENT_CHARS: Final = 16
 _MIN_STATEMENT_CHARS: Final = 6
 
-_NOISE: Final = re.compile(
-    # A page header printed into the speech, and the dotted line that ends an insertion.
+# "20 제429회-보건복지소위제2차(2025년11월18일)", printed into the speech at a page break.
+PAGE_HEADER: Final = re.compile(
     r"(?:\d{1,3}\s*)?제\d+회-\S{2,40}?\(\d{4}년\d{1,2}월\d{1,2}일\)(?:\s*\d{1,3}(?=\s|$))?"
+)
+_NOISE: Final = re.compile(
+    PAGE_HEADER.pattern +
+    # The dotted line that ends an insertion.
     r"|…{4,}"
     r"|\([^()]*(?:있음|없음|들음|듦|보이며|전자투표|회의중지|계속개의|실음)[^()]*\)"
     # "20. 산업 디지털 전환 촉진법 전부개정법률안(장철민 의원 대표발의)(의안번호 2220176)"
@@ -128,4 +132,4 @@ def classify_remark(text: str, role: str | None = None) -> RemarkKind:
     return RemarkKind.PROCEDURAL
 
 
-__all__ = ["RemarkKind", "classify_remark"]
+__all__ = ["PAGE_HEADER", "RemarkKind", "classify_remark"]

@@ -195,8 +195,10 @@ ChatGPT에서 서버 업데이트 뒤에도 8개만 보이면 먼저 앱 actions
 앞뒤 질의·답변과 공식 회의록 링크까지 정리해줘.
 ```
 
-응답의 `data_mode`는 `live_open_assembly_with_local_cache`, `live_checked_at`은 이번 조회
-시각이어야 합니다.
+응답에는 법안(`bills`), 회의별 핵심 발언(`discussions`), 확인 범위(`checked`), 한계(`limits`)와
+더 볼 수 있는 자료(`more`)가 있어야 합니다. 관련 발언을 모두 보려면 "자세히 보여줘"라고
+요청하세요(`detail="full"`). 조회 시각과 근거 장부는 `detail="audit"`의 `live_checked_at`과
+`answer_brief`에 있습니다.
 
 특정 법안이나 별칭 하나의 소위원회·상임위원회·본회의 주요 논의는 `explore_issue` 한 번으로
 조회합니다. `search_bills`, `list_meetings`, `search_speeches`를 먼저 각각 호출하지 마세요.

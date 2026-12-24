@@ -432,12 +432,14 @@ def main(
             )
             payload = tools.search_speeches(args.query, **kwargs)
             _print_demo(
-                payload, tools.explore_issue("인공지능")
+                payload, tools.explore_issue("인공지능", detail="audit")
             ) if args.command == "demo" else _print(payload)
         elif args.command == "inspect":
             _print(tools.get_speech(args.speech_id))
         elif args.command == "research":
-            _print_research(tools.explore_issue(args.query, limit=args.limit))
+            _print_research(
+                tools.explore_issue(args.query, limit=args.limit, detail="audit")
+            )
         elif args.command == "mcp":
             from kasm.mcp.server import run
 
