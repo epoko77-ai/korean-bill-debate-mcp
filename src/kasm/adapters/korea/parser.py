@@ -11,7 +11,7 @@ from .normalizer import normalize_name, normalize_organization, normalize_role, 
 # Increment whenever attribution-affecting parsing rules change.  Cache reuse
 # is keyed by this value; keeping v5 after the role-layout fixes caused hosted
 # requests to reuse stale speakers and miss otherwise recoverable turns.
-PARSER_VERSION = "korea-rules-v7"
+PARSER_VERSION = "korea-rules-v8"
 
 # Real transcripts most commonly use ○ or ◯, with optional spaces and a colon.
 _BULLET_MARKER = re.compile(
@@ -54,10 +54,32 @@ _ROLE_SUFFIXES = (
     "부의장",
     "국무총리",
     "진술인",
+    "증인",
+    "참고인",
+    "사무차장",
+    "입법차장",
+    "차장",
+    "본부장",
+    "단장",
+    "정책관직무대리",
+    "직무대리",
+    "정책관",
+    "기획관",
+    "심의관",
 )
 _ROLE_PATTERN = "|".join(sorted(_ROLE_SUFFIXES, key=len, reverse=True))
 _ROLE_FIRST = re.compile(rf"^(?P<role>{_ROLE_PATTERN})\s*(?P<name>[가-힣·]{{2,12}})$")
 _NAME_FIRST = re.compile(rf"^(?P<name>[가-힣·]{{2,12}})\s*(?P<role>{_ROLE_PATTERN})$")
+# A few members are recorded under their Chinese-character name (柳榮夏 위원).
+_HANJA_NAME = r"[\u4e00-\u9fff\uf900-\ufaff]{2,4}"
+_HANJA_NAME_FIRST = re.compile(rf"^(?P<name>{_HANJA_NAME})\s*(?P<role>위원|의원)$")
+# Older minutes put one space, not two, between the speaker and the speech. The label
+# must then be a complete "role name" or "name 위원" to be told apart from the speech.
+_SINGLE_SPACE_MARKER = re.compile(
+    rf"(?m)^[ \t]*[○◯●][ \t]*(?P<label>[^\s:：]{{0,40}}?(?:{_ROLE_PATTERN})[ \t]+"
+    rf"(?P<named>[가-힣]{{2,4}})|(?P<member>[가-힣]{{2,4}}|{_HANJA_NAME})[ \t]+(?:위원|의원))"
+    r"(?:[ \t]+|$)(?P<inline>[^\n]*)"
+)
 _ORG_ROLE_NAME = re.compile(
     rf"^(?P<org>.+?)\s+(?P<role>{_ROLE_PATTERN})\s+(?P<name>[가-힣·]{{2,12}})$"
 )
@@ -117,8 +139,10 @@ _INLINE_NON_NAMES = frozenset(
     }
 )
 _KOREAN_SURNAME_INITIALS = frozenset(
-    "김이박최정강조윤장임한오서신권황안송전홍유고문양손배백허남심노하곽성차주우구민진지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국어은편용예봉사부가복태목형피두감동호빈범좌견"
+    "김이박최정강조윤장임한오서신권황안송전홍유고문양손배백허남심노하곽성차주우구민진지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국어은편용예봉사부가복태목형피두감동호빈범좌견인라갈"
 )
+# Words that open a heading such as "전문 위원" or "출석 위원" where a name would stand.
+_HEADING_WORDS = frozenset({"전문", "출석", "참석", "소속", "해당", "선임", "위원", "의원"})
 _INLINE_ROLE_ADDRESS = re.compile(r"^(?:위원|의원)(?:님|들|\s+여러분)")
 
 # Minutes PDFs sometimes render section headings with the same bullet glyph used
@@ -194,7 +218,7 @@ def split_speaker_label(label: str) -> tuple[str, str | None, str | None]:
     match = _ROLE_FIRST.match(label)
     if match:
         return normalize_name(match["name"]), normalize_role(match["role"]), None
-    match = _NAME_FIRST.match(label)
+    match = _NAME_FIRST.match(label) or _HANJA_NAME_FIRST.match(label)
     if match:
         return normalize_name(match["name"]), normalize_role(match["role"]), None
     match = _COMPACT_ORG_ROLE_NAME.match(label)
@@ -365,10 +389,25 @@ class KoreaTranscriptParser:
 
     @staticmethod
     def _markers(source: str) -> list[re.Match[str]]:
-        bullet = list(_BULLET_MARKER.finditer(source))
+        by_start = {match.start(): match for match in _BULLET_MARKER.finditer(source)}
+        for match in _SINGLE_SPACE_MARKER.finditer(source):
+            if not _is_personal_name(match["named"] or match["member"]):
+                continue
+            known = by_start.get(match.start())
+            # A wide gap further along the line makes the first pattern read the
+            # beginning of the speech as part of the label, so the shorter one wins.
+            if known is None or len(match["label"]) < len(known["label"].rstrip()):
+                by_start[match.start()] = match
+        bullet = [by_start[start] for start in sorted(by_start)]
         # Colon markers are fallback-only: mixing them tends to mistake times
         # and headings for speakers.
         return bullet or list(_COLON_MARKER.finditer(source))
+
+
+def _is_personal_name(value: str) -> bool:
+    if value in _INLINE_NON_NAMES or value in _HEADING_WORDS:
+        return False
+    return not "가" <= value[0] <= "힣" or value[0] in _KOREAN_SURNAME_INITIALS
 
 
 def _recover_wide_gap_speaker(

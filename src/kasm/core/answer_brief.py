@@ -977,6 +977,7 @@ def _measure(payload: Mapping[str, Any]) -> dict[str, Any]:
                 "proposed_at": bill.get("proposed_at"),
                 "process_result": bill.get("process_result") or bill.get("status"),
                 "processed_at": bill.get("processed_at"),
+                **({"progress": bill["progress"]} if bill.get("progress") else {}),
                 "official_url": bill.get("official_url"),
                 "documents_included": bill.get("documents_included"),
             }

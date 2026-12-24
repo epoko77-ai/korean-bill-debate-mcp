@@ -11,7 +11,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from kasm.core.models import Bill, Meeting, Speech
+from kasm.core.models import Bill, Meeting, Speech, pending_bill_progress
 from kasm.core.quality import issue_quality
 from kasm.core.relations import infer_question_answer_relations
 from kasm.indexing.embeddings import HashEmbeddingProvider, SentenceTransformersProvider
@@ -881,6 +881,7 @@ class LocalServices:
             "processed_at": item.get("processed_at"),
             "process_result": item.get("process_result"),
             "status": item.get("status"),
+            **({"progress": item["progress"]} if item.get("progress") else {}),
             "official_url": item.get("official_url"),
             "document_count": item.get("document_count", 0),
             "linked_by": item.get("linked_by"),
@@ -907,6 +908,18 @@ class LocalServices:
                         "official_url": bill["official_url"],
                     }
                 )
+            for step, stage in (("committee", "상임위"), ("judiciary", "법사위")):
+                if bill.get(f"{step}_processed_at") and bill.get(f"{step}_result"):
+                    events.append(
+                        {
+                            "date": bill[f"{step}_processed_at"],
+                            "event_type": f"bill_{step}_processed",
+                            "bill_no": bill["bill_no"],
+                            "title": bill["name"],
+                            "detail": f"{stage} {bill[f'{step}_result']}",
+                            "official_url": bill["official_url"],
+                        }
+                    )
             if bill.get("processed_at"):
                 events.append(
                     {
@@ -989,6 +1002,8 @@ class LocalServices:
     ) -> dict[str, Any]:
         row["status"] = row.get("process_result") or "계류"
         row["is_pending"] = not bool(row.get("process_result"))
+        if progress := pending_bill_progress(row):
+            row["progress"] = progress
         documents = self.database.connection.execute(
             """SELECT id, document_type, title, file_format, official_url, text,
                       source_hash, retrieved_at

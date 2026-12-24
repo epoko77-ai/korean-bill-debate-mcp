@@ -7,6 +7,7 @@ import pytest
 
 from kasm import __version__
 from kasm.adapters.korea.fetcher import MinutesFetcher
+from kasm.adapters.korea.pdf_text import _title_block_first
 
 
 class Response:
@@ -109,3 +110,40 @@ def test_rejects_non_official_or_non_pdf_sources(tmp_path: Path) -> None:
         fetcher.fetch("https://example.com/minutes.pdf")
     with pytest.raises(RuntimeError, match="not a PDF"):
         fetcher.fetch("https://record.assembly.go.kr/minutes.pdf")
+
+
+def test_minutes_are_read_with_pdfium_before_poppler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+
+    def pdfium_worker(command, **_kwargs):
+        commands.append(command)
+        Path(command[-1]).write_text("◯위원장 김영호 개회합니다.", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def unexpected_runner(*_args, **_kwargs):
+        raise AssertionError("Poppler must not run when PDFium succeeds")
+
+    monkeypatch.setattr("kasm.adapters.korea.pdf_text.subprocess.run", pdfium_worker)
+    fetcher = MinutesFetcher(
+        tmp_path,
+        opener=lambda *_args, **_kwargs: Response(b"%PDF-1.4 minutes"),
+        runner=unexpected_runner,
+    )
+
+    result = fetcher.fetch("https://record.assembly.go.kr/pdfium.pdf")
+
+    assert result.text == "◯위원장 김영호 개회합니다."
+    assert "--pdfium-worker" in commands[0]
+    # Text cached by an older extractor has another name and is therefore not reused.
+    assert result.text_path.name.endswith(".pdfium-1.txt")
+
+
+def test_a_title_block_stored_after_the_speeches_moves_to_the_front() -> None:
+    speeches = "제439회-정무제1차 1\n◯위원장 송기헌 개회합니다.\n"
+    title = "제439회국회\n의사일정\n1. 간사 선임의 건"
+
+    assert _title_block_first(speeches + title) == title + "\n" + speeches
+    ordinary = "제439회국회\n의사일정\n◯위원장 송기헌 개회합니다."
+    assert _title_block_first(ordinary) == ordinary

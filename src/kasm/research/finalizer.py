@@ -54,6 +54,20 @@ _OFFICIAL_HOSTS = {
     "record.assembly.go.kr",
     "likms.assembly.go.kr",
 }
+# A witness may be a private citizen, so "증인" alone does not mark a government answer.
+_GOVERNMENT_ROLE_MARKERS = (
+    "장관",
+    "차관",
+    "정부위원",
+    "처장",
+    "청장",
+    "실장",
+    "차장",
+    "본부장",
+    "정책관",
+    "기획관",
+    "심의관",
+)
 _STATUS_FIELDS = {
     "PROC_RESULT",
     "PROC_RESULT_CD",
@@ -579,6 +593,7 @@ def _evidence_records(
                         {
                             "bill_no": bill.bill_no,
                             "current_status": bill.status,
+                            **({"progress": bill.progress} if bill.progress else {}),
                             "official_status_rows": status_rows,
                         }
                     ),
@@ -1227,7 +1242,7 @@ def _looks_like_government_response(speech: Speech) -> bool:
     role = normalize_text(speech.speaker_role or "")
     organization = normalize_text(speech.organization or "")
     return bool(
-        any(marker in role for marker in ("장관", "차관", "정부위원", "처장", "청장", "실장"))
+        any(marker in role for marker in _GOVERNMENT_ROLE_MARKERS)
         or organization.endswith(("부", "처", "청"))
         or "정부" in organization
     )

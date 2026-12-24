@@ -65,3 +65,15 @@ def test_links_same_member_follow_up_and_second_answer() -> None:
     assert any(
         item.relation_type == "ANSWER_TO" and item.source_speech_id == "a2" for item in relations
     )
+
+
+def test_a_witness_called_to_a_hearing_answers_the_question() -> None:
+    relations = infer_question_answer_relations(
+        [
+            speech("q1", 1, "위원", "자료를 제출했습니까?"),
+            speech("a1", 2, "증인", "예, 제출했습니다."),
+        ]
+    )
+
+    assert [item.relation_type for item in relations] == ["QUESTION_TO", "ANSWER_TO"]
+

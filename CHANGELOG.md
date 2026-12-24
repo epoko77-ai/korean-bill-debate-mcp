@@ -17,11 +17,28 @@
   no longer restate their thread, and unread candidate meetings are listed by date and committee. A
   speech that the brief already quotes in full carries a `quoted_in_answer_brief` marker instead of
   its `text`. Shorter answers keep their previous shape.
+- Read minutes with PDFium (`pypdfium2`) on every host, in a separate process with a time limit. A
+  177-page hearing takes about 4 seconds instead of 30, so hosted requests no longer give up on it.
+  Poppler and pypdf remain the fallback, and review reports are still read as before.
+- Show how far a pending bill has come: the committee and judiciary results are stored in fields of
+  their own, summarized as `progress` ("상임위 수정가결(…) → 본회의 결과 없음"), and listed in the
+  timeline. `status` stays "계류" until the plenary decides. Existing local databases gain the new
+  columns when they are opened.
 - The text copy of a tool result is no longer indented, and tools declare the result size that Claude
   Code may show inline.
 
 ### Fixed
 
+- A speaker label followed by a single space starts a new turn. In some 2024 minutes most answers
+  were stored inside the previous speaker's text and could be quoted under the wrong name.
+- Witnesses, reference persons, deputy heads, bureau directors and members recorded in Chinese
+  characters keep a separate name and role ("증인조규홍" is now 조규홍, 증인), and an answer given by a
+  witness is linked to the question.
+- Minutes whose letters Poppler shuffled or whose first word it glued to the speaker label are read
+  correctly.
+- A dropped connection to the Open Assembly portal is tried again, instead of failing the answer.
+- Supporting text longer than 100,000 characters no longer stops the bill ranking with an error.
+- A judiciary-committee result is no longer listed as the final result in the bill inventory.
 - Agenda text extracted from minutes no longer overwrites official bill metadata. A first request
   could lose proposer and dates and return the minutes PDF as the bill URL.
 - "2026년에 발의된", "최근 발의된" and party names are no longer taken for a proposer's name, which

@@ -1,3 +1,5 @@
+import pytest
+
 from kasm.adapters.korea.normalizer import normalize_text
 from kasm.adapters.korea.parser import parse_transcript, split_speaker_label
 
@@ -210,3 +212,45 @@ def test_prose_reference_does_not_change_agenda_for_next_speaker():
 """
     speeches = parse_transcript(source).speeches
     assert speeches[1].agenda == "64. 형사소송법 일부개정법률안"
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("증인 이주호", ("이주호", "증인", None)),
+        ("증인조규홍", ("조규홍", "증인", None)),
+        ("참고인 안덕선", ("안덕선", "참고인", None)),
+        ("법원행정처차장 기우종", ("기우종", "차장", "법원행정처")),
+        ("산업통상부통상교섭본부장 박정성", ("박정성", "본부장", "산업통상부통상교섭")),
+        ("국토교통부주거복지정책관 이기봉", ("이기봉", "정책관", "국토교통부주거복지")),
+        ("柳榮夏 위원", ("柳榮夏", "위원", None)),
+        ("李憲昇위원", ("李憲昇", "위원", None)),
+    ],
+)
+def test_witnesses_and_officials_keep_a_name_and_a_role(label, expected) -> None:
+    assert split_speaker_label(label) == expected
+
+
+def test_one_space_after_the_label_still_starts_a_new_turn() -> None:
+    source = (
+        "◯소위원장 김영호 질의해 주십시오.\n"
+        "◯정성국 위원 자료를 제출했습니까?\n"
+        "◯증인 이주호 예, 그렇습니다.\n"
+        "◯보건복지부장관 조규홍 답변드리겠습니다.\n"
+    )
+
+    speeches = parse_transcript(source).speeches
+
+    assert [(speech.speaker_name, speech.speaker_role, speech.text) for speech in speeches] == [
+        ("김영호", "소위원장", "질의해 주십시오."),
+        ("정성국", "위원", "자료를 제출했습니까?"),
+        ("이주호", "증인", "예, 그렇습니다."),
+        ("조규홍", "장관", "답변드리겠습니다."),
+    ]
+
+
+@pytest.mark.parametrize("heading", ["출석 위원", "청가 위원(3인)", "출석 전문위원", "의안 회부"])
+def test_attendance_headings_are_not_speakers(heading: str) -> None:
+    source = f"◯위원장 김영호 산회를 선포합니다.\n◯{heading}\n고민정 김문수\n"
+
+    assert [speech.speaker_name for speech in parse_transcript(source).speeches] == ["김영호"]

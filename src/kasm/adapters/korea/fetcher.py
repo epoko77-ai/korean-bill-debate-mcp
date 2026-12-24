@@ -12,8 +12,10 @@ from urllib.parse import urlsplit
 
 from kasm import __version__
 
-from .pdf_text import FallbackExtractor, extract_pdf_text
+from .pdf_text import FallbackExtractor, extract_minutes_text
 
+# Part of the cached file name, so text from an older extractor is not reused.
+_TEXT_VERSION = "pdfium-1"
 ALLOWED_MINUTES_HOST = "record.assembly.go.kr"
 _USER_AGENT = f"Mozilla/5.0 (compatible; KASM/{__version__})"
 
@@ -48,7 +50,7 @@ class MinutesFetcher:
             raise ValueError("minutes URL must use the official record.assembly.go.kr host")
         fingerprint = hashlib.sha256(source_url.encode()).hexdigest()[:24]
         pdf_path = self.cache_dir / "minutes" / f"{fingerprint}.pdf"
-        text_path = self.cache_dir / "minutes" / f"{fingerprint}.txt"
+        text_path = self.cache_dir / "minutes" / f"{fingerprint}.{_TEXT_VERSION}.txt"
         pdf_path.parent.mkdir(parents=True, exist_ok=True)
         if refresh or not pdf_path.exists():
             request = urllib.request.Request(
@@ -69,7 +71,7 @@ class MinutesFetcher:
         raw = pdf_path.read_bytes()
         source_hash = hashlib.sha256(raw).hexdigest()
         if refresh or not text_path.exists():
-            extract_pdf_text(
+            extract_minutes_text(
                 pdf_path,
                 text_path,
                 runner=self._runner,
