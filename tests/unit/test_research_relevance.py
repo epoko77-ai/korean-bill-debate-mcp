@@ -527,3 +527,21 @@ def test_compact_proposer_label_is_only_a_representative_fallback() -> None:
 
     assert representative.match_reasons == ("proposer_exact:representative:김남근@PROPOSER",)
     assert unproven_co_proposer.relevant is False
+
+
+def test_the_wording_of_a_full_law_title_is_not_a_subject() -> None:
+    criteria = RelevanceCriteria.from_query("채용절차의 공정화에 관한 법률 관련 법안")
+
+    assert "채용절차" in criteria.issue_terms
+    assert "관한" not in criteria.issue_terms
+    other = {"BILL_ID": "other", "BILL_NM": "국군포로의 송환 및 대우 등에 관한 법률"}
+    assert not evaluate_candidate(other, criteria).relevant
+
+
+def test_a_committee_scope_covers_the_name_it_had_before() -> None:
+    criteria = RelevanceCriteria.from_query("채용절차 논의", committees=("재정경제기획위원회",))
+    meeting = {"id": "m1", "COMM_NAME": "기획재정위원회", "agenda_text": "채용절차 개정안"}
+    unrelated = {**meeting, "id": "m2", "COMM_NAME": "국방위원회"}
+
+    assert evaluate_candidate(meeting, criteria).relevant
+    assert evaluate_candidate(unrelated, criteria).rejection_reasons == ("committee_mismatch",)

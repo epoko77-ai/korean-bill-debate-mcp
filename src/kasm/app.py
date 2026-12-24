@@ -32,7 +32,7 @@ from kasm.search.hybrid import HybridSearch
 from kasm.search.law_names import law_subject
 from kasm.search.lexical import WORDS, LexicalSearch, fts_match_expression, query_terms
 from kasm.search.semantic import SemanticSearch
-from kasm.search.terminology import LEGAL_TERMINOLOGY, TermCategory
+from kasm.search.terminology import LEGAL_TERMINOLOGY, TermCategory, committee_names
 from kasm.storage.database import Database
 from kasm.storage.repositories import (
     BillDocumentRepository,
@@ -326,9 +326,13 @@ class LocalServices:
         return [dict(row) for row in rows]
 
     def list_meetings(self, **filters: Any) -> list[dict[str, Any]]:
-        clauses, parameters = [], []
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if filters.get("committee") is not None:
+            names = committee_names(filters["committee"])
+            clauses.append(f"committee_name_ko IN ({', '.join('?' * len(names))})")
+            parameters.extend(names)
         for key, column in (
-            ("committee", "committee_name_ko"),
             ("date_from", "date"),
             ("date_to", "date"),
             ("meeting_type", "meeting_type"),
@@ -371,8 +375,9 @@ class LocalServices:
             clauses.append("b.assembly_term = ?")
             parameters.append(filters["assembly_term"])
         if filters.get("committee"):
-            clauses.append("b.committee LIKE ?")
-            parameters.append(f"%{filters['committee']}%")
+            names = committee_names(filters["committee"])
+            clauses.append(f"({' OR '.join(['b.committee LIKE ?'] * len(names))})")
+            parameters.extend(f"%{name}%" for name in names)
         status = filters.get("status")
         if status == "pending":
             clauses.append("COALESCE(TRIM(b.process_result), '') = ''")
@@ -404,8 +409,9 @@ class LocalServices:
             document_clauses.append("b.assembly_term = ?")
             document_parameters.append(filters["assembly_term"])
         if filters.get("committee"):
-            document_clauses.append("b.committee LIKE ?")
-            document_parameters.append(f"%{filters['committee']}%")
+            names = committee_names(filters["committee"])
+            document_clauses.append(f"({' OR '.join(['b.committee LIKE ?'] * len(names))})")
+            document_parameters.extend(f"%{name}%" for name in names)
         if status == "pending":
             document_clauses.append("COALESCE(TRIM(b.process_result), '') = ''")
         elif status == "processed":

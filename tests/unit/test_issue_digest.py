@@ -115,13 +115,13 @@ def test_a_sentence_longer_than_the_passage_is_cut_around_the_subject() -> None:
     assert len(said) <= 160
 
 
-def _row(number: int, day: str, title: str) -> dict[str, Any]:
+def _row(number: int, day: str, title: str, committee: str = LABOR) -> dict[str, Any]:
     return {
         "DAE_NUM": "22",
         "CONF_ID": f"n{number:06d}",
         "CONF_DATE": day,
-        "COMM_NAME": LABOR,
-        "TITLE": f"{LABOR} {number}차",
+        "COMM_NAME": committee,
+        "TITLE": f"{committee} {number}차",
         "SUB_NAME": title,
         "PDF_LINK_URL": f"https://record.assembly.go.kr/minutes.pdf?id={number}",
     }
@@ -160,6 +160,7 @@ class OfficialClient:
             for row in self.rows.get(dataset, [])
             if str(asked.get("SUB_NAME") or "") in str(row.get("SUB_NAME") or "")
             and str(asked.get("CONF_DATE") or "") in str(row.get("CONF_DATE") or "")
+            and str(asked.get("COMM_NAME") or "") in str(row.get("COMM_NAME") or "")
         )
         return ApiPage(dataset, page, page_size, len(rows), rows, "https://fixture", dataset)
 
@@ -241,8 +242,26 @@ def test_reading_on_has_a_limit(tmp_path: Path) -> None:
 
     answer = _ask(service)
 
-    assert len(service.pipeline.fetcher.read) == 6
-    assert answer["more"]["unread_meetings"] == 3
+    assert len(service.pipeline.fetcher.read) == 8
+    assert answer["more"]["unread_meetings"] == 1
+
+
+@pytest.mark.parametrize("asked", ["환경노동위원회", LABOR])
+def test_a_renamed_committee_is_searched_under_both_names(tmp_path: Path, asked: str) -> None:
+    # The committee was renamed during the term; its earlier minutes keep the old name.
+    service = _service(tmp_path, "renamed", {1: ON_TOPIC, 2: ON_TOPIC}, minutes=5)
+    service.client.rows[COMMITTEE] = [
+        _row(1, "2026-12-19", AGENDA),
+        _row(2, "2026-12-18", AGENDA, "환경노동위원회"),
+        _row(3, "2026-12-17", AGENDA, "법제사법위원회"),
+    ]
+    services = ServiceContext(search=service, repository=service, catalog=service)
+
+    answer = KasmTools(services).explore_issue(f"{asked} 채용절차 개정 논의", limit=5)
+
+    assert {1, 2} <= set(service.pipeline.fetcher.read)
+    assert 3 not in service.pipeline.fetcher.read
+    assert [meeting["date"] for meeting in answer["discussions"]] == ["2026-12-18", "2026-12-19"]
 
 
 def test_a_shared_word_is_not_omitted_evidence(tmp_path: Path) -> None:

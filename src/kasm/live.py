@@ -50,7 +50,7 @@ from kasm.research.request_scope import requested_stages
 from kasm.search.law_names import everyday_law_names, law_name_steps
 from kasm.search.lexical import WORDS, query_terms
 from kasm.search.measure_aliases import MeasureAliasHint, resolve_measure_alias
-from kasm.search.terminology import LEGAL_TERMINOLOGY
+from kasm.search.terminology import LEGAL_TERMINOLOGY, committee_names
 from kasm.storage.database import Database
 from kasm.storage.repositories import (
     BillDocumentRepository,
@@ -132,7 +132,7 @@ _LIVE_BILL_INVENTORY_LIMIT = 50
 _LIVE_MEETING_INVENTORY_LIMIT = 50
 _TARGETED_DEADLINE_SECONDS = 120.0
 # When the best meetings say nothing on the subject, read on within the same request.
-_FURTHER_WINDOWS = 2
+_FURTHER_WINDOWS = 3
 _FURTHER_READING_SECONDS = 20.0
 _SPEECH_ID = re.compile(
     r"(?P<meeting>kna:(?P<term>\d+):(?P<kind>[a-z]+):(?P<date>\d{4}-\d{2}-\d{2}):.+):speech-\d+"
@@ -1173,18 +1173,14 @@ class LiveAssemblyServices:
         """
 
         years = range(int(months[0][:4]), int(months[-1][:4]) + 1) if months else ()
-        searches: list[tuple[MeetingSource, dict[str, str | int]]] = []
-        for year in years:
-            for source in (MeetingSource.COMMITTEE, MeetingSource.PLENARY):
-                for term in terms:
-                    parameters: dict[str, str | int] = {
-                        "DAE_NUM": assembly_term,
-                        "CONF_DATE": str(year),
-                        "SUB_NAME": term,
-                    }
-                    if committee and source is MeetingSource.COMMITTEE:
-                        parameters["COMM_NAME"] = committee
-                    searches.append((source, parameters))
+        searches = [
+            search
+            for year in years
+            for term in terms
+            for search in _meeting_searches(
+                {"DAE_NUM": assembly_term, "CONF_DATE": str(year), "SUB_NAME": term}, committee
+            )
+        ]
         found = self._fetch_meeting_rows(searches, deadline_at=deadline_at)
         answered = [rows for rows in found if rows is not None]
         return [row for rows in answered for row in rows], len(answered)
@@ -1548,16 +1544,13 @@ class LiveAssemblyServices:
             return rows, api_calls, months
         # Without a single matching agenda title, fall back to reading every
         # meeting of the window: the topic may only appear in the discussion.
-        searches: list[tuple[MeetingSource, dict[str, str | int]]] = []
-        for date_query in _meeting_date_queries(months, as_of=self._now().date()):
-            for source in (MeetingSource.COMMITTEE, MeetingSource.PLENARY):
-                parameters: dict[str, str | int] = {
-                    "DAE_NUM": assembly_term,
-                    "CONF_DATE": date_query,
-                }
-                if committee and source is MeetingSource.COMMITTEE:
-                    parameters["COMM_NAME"] = committee
-                searches.append((source, parameters))
+        searches = [
+            search
+            for date_query in _meeting_date_queries(months, as_of=self._now().date())
+            for search in _meeting_searches(
+                {"DAE_NUM": assembly_term, "CONF_DATE": date_query}, committee
+            )
+        ]
         for found in self._fetch_meeting_rows(searches, deadline_at=deadline_at):
             if found is not None:
                 api_calls += 1
@@ -1640,12 +1633,15 @@ class LiveAssemblyServices:
                 )
             deadline_exceeded = deadline_exceeded or self._deadline_expired(deadline_at)
         else:
-            subcommittees: dict[str, str | int] = {"ERACO": f"제{term}대"}
-            if committee:
-                subcommittees["CMIT_NM"] = committee
+            sittings: dict[str, str | int] = {"ERACO": f"제{term}대"}
             list_subcommittees = partial(
                 self._fetch_meeting_rows,
-                [(MeetingSource.SUBCOMMITTEE, subcommittees)],
+                [
+                    (MeetingSource.SUBCOMMITTEE, {**sittings, "CMIT_NM": name})
+                    for name in committee_names(committee)
+                ]
+                if committee
+                else [(MeetingSource.SUBCOMMITTEE, sittings)],
                 deadline_at=deadline_at,
             )
             # The list of subcommittee sittings does not depend on the topic.
@@ -1661,9 +1657,12 @@ class LiveAssemblyServices:
                     committee=committee,
                     deadline_at=deadline_at,
                 )
-                (subcommittee_rows,) = subcommittee_list.result()
-            if subcommittee_rows is not None:
-                api_calls += 1
+                subcommittee_lists = [
+                    found for found in subcommittee_list.result() if found is not None
+                ]
+            if subcommittee_lists:
+                api_calls += len(subcommittee_lists)
+                subcommittee_rows = [row for found in subcommittee_lists for row in found]
                 # These rows carry no topic filter, so they keep the original window.
                 listed = _filter_meeting_rows_by_scope(subcommittee_rows, scope, queried_months)
                 if scope.get("candidate_basis") == "agenda_title_topic":
@@ -3064,6 +3063,24 @@ def _meeting_id_of(row: dict[str, Any]) -> str | None:
         return None
 
 
+def _meeting_searches(
+    parameters: dict[str, str | int], committee: str | None
+) -> list[tuple[MeetingSource, dict[str, str | int]]]:
+    """Search the committee minutes, under each name of *committee*, and the plenary minutes."""
+
+    # ``COMM_NAME`` is a substring filter: "환경노동위원회" also finds the longer new name.
+    names = committee_names(committee) if committee else ()
+    named = [
+        {**parameters, "COMM_NAME": name}
+        for name in names
+        if not any(other != name and other in name for other in names)
+    ] or [parameters]
+    return [
+        *((MeetingSource.COMMITTEE, search) for search in named),
+        (MeetingSource.PLENARY, parameters),
+    ]
+
+
 def _sittings_of_same_committees(
     listed: Iterable[dict[str, Any]], on_topic: Iterable[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -3836,7 +3853,7 @@ def _meeting_relevance(row: dict[str, Any], query: str, committee: str | None) -
     # discovery. Instruction words such as "정리해줘" or generic "법안" must
     # not displace an AI-titled committee agenda.
     score = sum(term.casefold() in haystack for term in _bill_queries(query))
-    if committee and committee.casefold() in haystack:
+    if committee and any(name.casefold() in haystack for name in committee_names(committee)):
         score += 5
     return score, _value(row, "CONF_DATE", "CONF_DT") or ""
 

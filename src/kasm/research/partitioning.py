@@ -34,7 +34,7 @@ from kasm.research.collector import MetadataKind, MetadataPartition
 from kasm.research.contracts import EvidenceType
 from kasm.research.planner import ResearchPlan
 from kasm.search.lexical import query_terms
-from kasm.search.terminology import LEGAL_TERMINOLOGY, TermRelation
+from kasm.search.terminology import LEGAL_TERMINOLOGY, TermRelation, committee_names
 
 
 class OfficialSourceKind(StrEnum):
@@ -512,6 +512,9 @@ class ResearchPartitionPlanner:
                 "provide a Korean query explicitly"
             )
 
+        meeting_committees = tuple(
+            dict.fromkeys(name for item in contract.committees for name in committee_names(item))
+        )
         planned: list[PlannedMetadataPartition] = []
         if needs_bills:
             for assembly_term in contract.assembly_terms:
@@ -536,7 +539,7 @@ class ResearchPartitionPlanner:
                         self._exact_bill_meeting_partitions(
                             term_range.assembly_term,
                             exact_numbers,
-                            contract.committees,
+                            meeting_committees,
                             term_range.date_from,
                             term_range.date_to,
                             include_plenary=needs_all_minutes,
@@ -547,7 +550,7 @@ class ResearchPartitionPlanner:
                     planned.extend(
                         self._meeting_partitions(
                             term_range.assembly_term,
-                            contract.committees,
+                            meeting_committees,
                             term_range.months,
                             term_range.date_from,
                             term_range.date_to,
