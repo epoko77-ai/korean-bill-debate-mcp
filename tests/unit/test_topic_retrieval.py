@@ -306,7 +306,7 @@ def test_broad_literal_is_paged_only_when_no_narrower_term_found_bills(tmp_path)
     rows = service._refresh_bills(query="드론 산업", assembly_term=22, include_documents=False)
 
     assert len(rows) == 103
-    assert _bill_names(client) == ["드론", "산업"]
+    assert sorted(_bill_names(client)) == ["드론", "산업"]
     assert service._broad_bill_terms == ["산업"]
     assert _agenda_terms("드론 산업", service._broad_bill_terms) == ["드론"]
 

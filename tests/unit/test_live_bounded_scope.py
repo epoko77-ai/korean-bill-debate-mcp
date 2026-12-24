@@ -534,7 +534,8 @@ def test_ai_basic_act_uses_source_for_committee_and_vehicle_for_plenary(
             DATASET_BY_SOURCE[MeetingSource.SUBCOMMITTEE],
         }
     ]
-    assert meeting_calls == [
+    assert len(meeting_calls) == 2
+    for expected in (
         (
             DATASET_BY_SOURCE[MeetingSource.COMMITTEE],
             {"DAE_NUM": 22, "CONF_DATE": "2024", "SUB_NAME": "2203072"},
@@ -543,7 +544,8 @@ def test_ai_basic_act_uses_source_for_committee_and_vehicle_for_plenary(
             DATASET_BY_SOURCE[MeetingSource.PLENARY],
             {"DAE_NUM": 22, "CONF_DATE": "2024", "SUB_NAME": "2206772"},
         ),
-    ]
+    ):
+        assert expected in meeting_calls
     assert service.last_refresh["meeting_api_calls"] == 2
     assert service.last_refresh["meeting_candidates"] == 3
     assert service.last_refresh["checked_candidate_count"] == 3
@@ -764,11 +766,8 @@ def test_live_metadata_calls_are_bounded_to_three_bill_and_three_meeting_queries
     ]
 
     assert [bill["BILL_NO"] for bill in bills] == ["2210002"]
-    assert [call["BILL_NAME"] for call in bill_calls] == [
-        "인공지능",
-        "AI",
-        "인공지능 기본법",
-    ]
+    # Requests run side by side, so only their number and content are fixed.
+    assert sorted(call["BILL_NAME"] for call in bill_calls) == ["AI", "인공지능", "인공지능 기본법"]
 
     client.calls.clear()
     service._refresh_meetings(
