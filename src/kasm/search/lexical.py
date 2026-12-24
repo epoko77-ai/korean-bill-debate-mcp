@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections.abc import Iterable
 from typing import Any
 
 from .filters import SearchFilters
 
 WORDS = re.compile(r"[\w가-힣]+", re.UNICODE)
+_HANGUL_WORD = re.compile(r"[가-힣]{2,}")
 _PARTICLES = (
     "으로",
     "에서",
@@ -44,6 +46,18 @@ def query_terms(query: str) -> list[str]:
     return terms
 
 
+def fts_match_expression(terms: Iterable[str]) -> str:
+    """Build an FTS5 expression that also finds a Korean word with its endings attached.
+
+    FTS5 splits Korean on spaces only, so "노동" alone misses "노동을" and "노동자".
+    Hangul terms of two or more syllables therefore match as token prefixes.
+    """
+
+    return " OR ".join(
+        f'"{term}"*' if _HANGUL_WORD.fullmatch(term) else f'"{term}"' for term in terms
+    )
+
+
 class LexicalSearch:
     def __init__(self, connection: sqlite3.Connection | Any) -> None:
         self.connection = getattr(connection, "connection", connection)
@@ -62,7 +76,7 @@ class LexicalSearch:
             raise ValueError("candidate_limit must be positive")
         filters = filters or SearchFilters()
         clauses = ["speeches_fts MATCH ?"]
-        parameters: list[Any] = [" OR ".join(f'"{term}"' for term in terms)]
+        parameters: list[Any] = [fts_match_expression(terms)]
         mapping = {
             "assembly_term": "m.assembly_term = ?",
             "speaker_role": "s.speaker_role = ?",

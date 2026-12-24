@@ -224,6 +224,20 @@ def build_answer_brief(
             }
         )
 
+    unmatched_terms = _mapping(payload.get("live_refresh")).get("unmatched_subject_terms")
+    if isinstance(unmatched_terms, list) and unmatched_terms:
+        gaps.append(
+            {
+                "kind": "subject_term_unmatched",
+                "terms": [str(term) for term in unmatched_terms],
+                "reason": "no_selected_bill_or_speech_contains_term",
+                "instruction": (
+                    "이 주제어가 들어 있는 법안·발언은 이번 조회에서 확인되지 않았습니다. "
+                    "나머지 단어만 겹친 자료를 답으로 제시하지 말고 먼저 이 사실을 밝히세요."
+                ),
+            }
+        )
+
     measure = _measure(payload)
     unallocated_candidates = _unallocated_candidate_count(payload, candidate_ids)
     if unallocated_candidates:

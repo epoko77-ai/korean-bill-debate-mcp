@@ -37,18 +37,83 @@ _INVALID_NAMES: Final = frozenset(
         "해당",
         "현직",
         "야당",
+        # Words that ordinarily precede "발의" or "의원" without naming anyone.
+        "각각",
+        "금년",
+        "남성",
+        "누가",
+        "누구",
+        "다선",
+        "다수",
+        "당시",
+        "동료",
+        "모두",
+        "비례",
+        "비례대표",
+        "소속",
+        "신규",
+        "여성",
+        "오늘",
+        "올해",
+        "의원들",
+        "어제",
+        "우리",
+        "이달",
+        "이들",
+        "이미",
+        "이번",
+        "이번달",
+        "이번주",
+        "이전",
+        "이후",
+        "일부",
+        "작년",
+        "재선",
+        "전직",
+        "정식",
+        "제정안",
+        "조례안",
+        "주로",
+        "주민",
+        "중진",
+        "지금",
+        "지난달",
+        "지난해",
+        "지역구",
+        "직접",
+        "처음",
+        "청년",
+        "초선",
+        "최근",
+        "최다",
+        "최초",
+        "추가",
+        "출신",
+        "함께",
+        "현재",
     }
 )
 _INVALID_NAME_SUFFIXES: Final = (
     "국회",
+    "국민의힘",
+    "당",
     "대통령",
     "위원회",
+)
+# "이번에 발의된", "조례안을 발의한": an adverbial or object phrase, not a name.
+_NON_NAME_ENDINGS: Final = ("에", "에서", "까지", "부터", "를", "으로", "안을", "안이")
+# Without an explicit "의원", a bare word before "발의" must at least begin with
+# a Korean surname before it may become a hard proposer filter.
+_SURNAMES: Final = frozenset(
+    "가간갈감강견경계고공곽구국권금기길김나남노당도동두라류마맹명모목문민박반방배백범변복봉부빈"
+    "사서석선설성소손송승시신심안양어엄여연염영예오옥온왕용우원위유육윤은음이인임장전정제조종주"
+    "지진차채천초최추탁태편표피하한함허현형호홍화황"
 )
 
 
 def _name_first(role: str) -> re.Pattern[str]:
     return re.compile(
-        rf"(?<![가-힣]){_NAME_TEXT}\s*의원(?:이|가|은|는|의)?\s*{role}\s*발의"
+        rf"(?<![가-힣0-9]){_NAME_TEXT}\s*의원(?:이|가|은|는|의)?\s*{role}\s*발의"
     )
 
 
@@ -60,7 +125,7 @@ def _role_first(role: str) -> re.Pattern[str]:
 
 def _explicit_role_name_first(role: str) -> re.Pattern[str]:
     return re.compile(
-        rf"(?<![가-힣])(?P<name>[가-힣]{{2,5}}?)(?:이|가|은|는|의)?\s*"
+        rf"(?<![가-힣0-9])(?P<bare>[가-힣]{{2,5}}?)(?:이|가|은|는|의)?\s*"
         rf"{role}\s*발의"
     )
 
@@ -77,11 +142,11 @@ _CO_PROPOSER_PATTERNS: Final = (
 )
 _ANY_PROPOSER_PATTERNS: Final = (
     re.compile(
-        rf"(?<![가-힣]){_NAME_TEXT}\s*의원(?:이|가|은|는|의)?\s*"
+        rf"(?<![가-힣0-9]){_NAME_TEXT}\s*의원(?:이|가|은|는|의)?\s*"
         rf"(?!대표\s*|공동\s*)발의"
     ),
     re.compile(
-        r"(?<![가-힣])(?P<name>[가-힣]{2,5}?)(?:이|가|은|는|의)?\s*"
+        r"(?<![가-힣0-9])(?P<bare>[가-힣]{2,5}?)(?:이|가|은|는|의)?\s*"
         r"(?!대표\s*|공동\s*)발의"
     ),
     re.compile(
@@ -145,6 +210,16 @@ def valid_member_name(value: str) -> bool:
     )
 
 
+def _plausible_bare_name(value: str) -> bool:
+    """Accept a role-only word as a member only when it is shaped like a name."""
+
+    return (
+        valid_member_name(value)
+        and value[0] in _SURNAMES
+        and not value.endswith(_NON_NAME_ENDINGS)
+    )
+
+
 def _names_for_patterns(
     query: str,
     patterns: tuple[re.Pattern[str], ...],
@@ -152,9 +227,11 @@ def _names_for_patterns(
     located: list[tuple[int, str]] = []
     for pattern in patterns:
         for match in pattern.finditer(query):
-            name = match.group("name")
-            if valid_member_name(name):
-                located.append((match.start("name"), name))
+            group = "bare" if "bare" in pattern.groupindex else "name"
+            name = match.group(group)
+            accepted = _plausible_bare_name(name) if group == "bare" else valid_member_name(name)
+            if accepted:
+                located.append((match.start(group), name))
     located.sort()
     return tuple(dict.fromkeys(name for _position, name in located))
 
