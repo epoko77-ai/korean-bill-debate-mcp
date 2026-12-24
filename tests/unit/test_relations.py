@@ -76,4 +76,3 @@ def test_a_witness_called_to_a_hearing_answers_the_question() -> None:
     )
 
     assert [item.relation_type for item in relations] == ["QUESTION_TO", "ANSWER_TO"]
-

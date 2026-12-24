@@ -676,4 +676,3 @@ def test_long_supporting_text_does_not_stop_the_ranking() -> None:
 
     assert len(body) > 100_000
     assert result.relevant
-
