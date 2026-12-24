@@ -15,6 +15,7 @@ from time import sleep, time
 from typing import Any
 
 from kasm import __version__
+from kasm.core.files import write_atomically
 
 OPEN_ASSEMBLY_BASE_URL = "https://open.assembly.go.kr/portal/openapi"
 _USER_AGENT = f"Mozilla/5.0 (compatible; KASM/{__version__})"
@@ -154,7 +155,7 @@ class AssemblyOpenApiClient:
                 raise AssemblyApiError(f"Open Assembly request failed: {safe_error}") from exc
             if cache_path:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
-                cache_path.write_bytes(raw)
+                write_atomically(cache_path, raw)
         return self._decode(dataset, page, page_size, url, raw)
 
     def _read(self, request: urllib.request.Request) -> bytes:

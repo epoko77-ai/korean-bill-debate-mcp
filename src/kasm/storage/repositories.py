@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any, Generic, TypeVar
 
 from kasm.core.exceptions import NotFoundError
@@ -19,6 +20,33 @@ from kasm.core.models import (
 )
 
 T = TypeVar("T")
+
+_OPEN_TRANSACTIONS: set[int] = set()
+
+
+@contextmanager
+def transaction(connection: sqlite3.Connection) -> Iterator[None]:
+    """Commit once when the outermost block ends, or undo all of it on an error.
+
+    Minutes hold more than a thousand records. Committing each one costs seconds on a
+    slow disk, and an error halfway would leave a meeting that is only partly stored.
+    """
+
+    key = id(connection)
+    if key in _OPEN_TRANSACTIONS:
+        yield
+        return
+    _OPEN_TRANSACTIONS.add(key)
+    try:
+        with connection:
+            yield
+    finally:
+        _OPEN_TRANSACTIONS.discard(key)
+
+
+def _commit(connection: sqlite3.Connection) -> None:
+    if id(connection) not in _OPEN_TRANSACTIONS:
+        connection.commit()
 
 
 class Repository(Generic[T]):
@@ -46,7 +74,7 @@ class Repository(Generic[T]):
 
     def delete(self, record_id: str) -> bool:
         cursor = self.connection.execute(f"DELETE FROM {self.table} WHERE id = ?", (record_id,))
-        self.connection.commit()
+        _commit(self.connection)
         return cursor.rowcount > 0
 
 
@@ -64,7 +92,7 @@ class AgendaRepository(Repository[Agenda]):
         _upsert(self.connection, self.table, agenda.to_dict(), "id")
 
     def save_many(self, agendas: Iterable[Agenda]) -> None:
-        with self.connection:
+        with transaction(self.connection):
             for agenda in agendas:
                 _upsert(self.connection, self.table, agenda.to_dict(), "id", commit=False)
 
@@ -90,7 +118,7 @@ class SpeechRepository(Repository[Speech]):
         _upsert(self.connection, self.table, speech.to_dict(), "id")
 
     def save_many(self, speeches: Iterable[Speech]) -> None:
-        with self.connection:
+        with transaction(self.connection):
             for speech in speeches:
                 _upsert(self.connection, self.table, speech.to_dict(), "id", commit=False)
 
@@ -125,10 +153,10 @@ class BillRepository(Repository[Bill]):
             "ON CONFLICT DO NOTHING",
             list(data.values()),
         )
-        self.connection.commit()
+        _commit(self.connection)
 
     def save_many(self, bills: Iterable[Bill]) -> None:
-        with self.connection:
+        with transaction(self.connection):
             for bill in bills:
                 _upsert(self.connection, self.table, bill.to_dict(), "id", commit=False)
 
@@ -178,4 +206,4 @@ def _upsert(
     )
     connection.execute(sql, [data[column] for column in columns])
     if commit:
-        connection.commit()
+        _commit(connection)

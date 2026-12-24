@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from kasm.core.models import Bill
-from kasm.storage.repositories import BillRepository
+from kasm.storage.repositories import BillRepository, transaction
 
 BILL_DATASET = "nzmimeepazxkubdpn"
 BILL_STATUS_DATASET = "nwbpacrgavhjryiph"
@@ -104,7 +104,7 @@ def rebuild_speech_bill_links(
     if not full_rebuild and not targeted_speech_ids and not targeted_bill_ids:
         return 0
 
-    with database:
+    with transaction(database):
         generated_links: set[tuple[str, str, str]] = set()
         if full_rebuild:
             bill_rows = database.execute("SELECT id, bill_no FROM bills").fetchall()

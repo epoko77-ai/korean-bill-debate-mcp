@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from .fetcher import MinutesFetcher
+from .fetcher import FetchedMinutes, MinutesFetcher
 from .ingestion import IngestionResult, OpenAssemblyIngestor, _first
 from .parser import parse_transcript
 
@@ -44,14 +44,24 @@ class OpenAssemblyPipeline:
             ready_to_commit=bool(parsed.speeches) and not parsed.failures,
         )
 
-    def sync(self, row: Mapping[str, Any], *, refresh: bool = False) -> IngestionResult:
-        fetched = self.fetcher.fetch(self.minutes_url(row), refresh=refresh)
+    def fetch(self, row: Mapping[str, Any], *, refresh: bool = False) -> FetchedMinutes:
+        """Download and extract minutes without touching the database.
+
+        Several of these may run at once; storing the result may not.
+        """
+
+        return self.fetcher.fetch(self.minutes_url(row), refresh=refresh)
+
+    def store(self, row: Mapping[str, Any], fetched: FetchedMinutes) -> IngestionResult:
         return self.ingestor.ingest(
             row,
             fetched.text,
             source_hash=fetched.source_hash,
             source_url=fetched.source_url,
         )
+
+    def sync(self, row: Mapping[str, Any], *, refresh: bool = False) -> IngestionResult:
+        return self.store(row, self.fetch(row, refresh=refresh))
 
 
 def distinct_minutes_rows(

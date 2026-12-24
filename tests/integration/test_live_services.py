@@ -16,6 +16,13 @@ from kasm.adapters.korea.sources import DATASET_BY_SOURCE, MeetingSource
 from kasm.live import LiveAssemblyServices, _research_pagination
 from kasm.storage.database import Database
 
+
+def replace_minutes_reader(service: LiveAssemblyServices, read: Any) -> None:
+    """Download nothing and let ``read`` store the minutes of a row."""
+
+    service.pipeline.fetch = lambda row: row  # type: ignore[assignment, method-assign]
+    service.pipeline.store = lambda row, _fetched: read(row)  # type: ignore[method-assign]
+
 ROOT = Path(__file__).parents[2]
 
 
@@ -93,7 +100,7 @@ def test_empty_cache_is_hydrated_from_live_api_before_speech_search(tmp_path) ->
             row, transcript, source_hash="fixture", source_url=row["PDF_LINK_URL"]
         )
 
-    service.pipeline.sync = sync  # type: ignore[method-assign]
+    replace_minutes_reader(service, sync)
     results = service.search("실제 집행 과정", limit=10)
 
     assert results[0]["speaker"] == "문대림"
@@ -384,7 +391,7 @@ def test_issue_exposes_complete_candidate_inventory_before_selected_detail(tmp_p
         document_client=None,
         document_fetcher=None,
     )
-    service.pipeline.sync = lambda _row: None  # type: ignore[method-assign]
+    replace_minutes_reader(service, lambda _row: None)
 
     result = service.explore_issue("인공지능 입법", limit=2)
 
@@ -675,8 +682,8 @@ def test_minutes_refresh_returns_a_continuation_offset(tmp_path) -> None:
         max_minutes_per_request=2,
     )
     attempted: list[str] = []
-    service.pipeline.sync = (  # type: ignore[method-assign]
-        lambda row: attempted.append(str(row["PDF_LINK_URL"]))
+    replace_minutes_reader(
+        service, lambda row: attempted.append(str(row["PDF_LINK_URL"]))
     )
 
     service._refresh_meetings(
@@ -710,7 +717,7 @@ def test_minutes_failure_can_never_be_reported_as_complete(tmp_path) -> None:
     def fail_sync(_row):
         raise RuntimeError("fixture failure")
 
-    service.pipeline.sync = fail_sync  # type: ignore[method-assign]
+    replace_minutes_reader(service, fail_sync)
     service._refresh_meetings(
         query="인공지능",
         committee=None,

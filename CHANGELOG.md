@@ -27,8 +27,19 @@
 - The text copy of a tool result is no longer indented, and tools declare the result size that Claude
   Code may show inline.
 
+- Look up bills and meetings, and download minutes, up to four at a time instead of one after another.
+  Minutes are still stored in ranked order, so a question gets the same answer as before.
+- Store the minutes of a meeting in one transaction instead of one per record (1,532 for a 177-page
+  hearing). An error can no longer leave a meeting that is only partly stored.
+- `live_refresh.elapsed_seconds` reports how long the bill search, the meeting search and the minutes
+  took.
+
 ### Fixed
 
+- The attendance list, voting rolls and reports printed after the closing note are no longer part of
+  the last remark. They could be quoted as the words of the chair, and bills that were only listed
+  there were linked to that remark. Cached minutes are read again once.
+- A download that is interrupted no longer leaves a damaged file in the cache.
 - A speaker label followed by a single space starts a new turn. In some 2024 minutes most answers
   were stored inside the previous speaker's text and could be quoted under the wrong name.
 - Witnesses, reference persons, deputy heads, bureau directors and members recorded in Chinese

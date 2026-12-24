@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import UTC, date, datetime
+from itertools import count
 from typing import Any
 
 from kasm.adapters.korea.bills import BILL_DATASET, BILL_STATUS_DATASET
@@ -23,6 +24,13 @@ from kasm.live import (
 from kasm.mcp.tools import KasmTools, ServiceContext
 from kasm.search.measure_aliases import resolve_measure_alias
 from kasm.storage.database import Database
+
+
+def replace_minutes_reader(service: LiveAssemblyServices, read: Any) -> None:
+    """Download nothing and let ``read`` store the minutes of a row."""
+
+    service.pipeline.fetch = lambda row: row  # type: ignore[assignment, method-assign]
+    service.pipeline.store = lambda row, _fetched: read(row)  # type: ignore[method-assign]
 
 QUERY = (
     "2026년 발의된 인공지능 관련 법안 중 중요도가 높은 법안을 5개 정도 "
@@ -512,7 +520,7 @@ def test_ai_basic_act_uses_source_for_committee_and_vehicle_for_plenary(
             source_url=str(row["PDF_LINK_URL"]),
         )
 
-    service.pipeline.sync = sync_ai_basic_act  # type: ignore[method-assign]
+    replace_minutes_reader(service, sync_ai_basic_act)
 
     result = service.explore_issue(AI_BASIC_ACT_QUERY, limit=20)
 
@@ -824,7 +832,7 @@ def test_incident_alias_checks_full_vehicle_path_and_three_stage_minutes(
             source_url=str(row["PDF_LINK_URL"]),
         )
 
-    service.pipeline.sync = sync_incident  # type: ignore[method-assign]
+    replace_minutes_reader(service, sync_incident)
 
     result = service.explore_issue(INCIDENT_QUERY, limit=20)
 
@@ -980,7 +988,7 @@ def test_doctornow_production_layout_survives_to_answer_brief(tmp_path) -> None:
             source_url=str(row["PDF_LINK_URL"]),
         )
 
-    service.pipeline.sync = sync_production_layout  # type: ignore[method-assign]
+    replace_minutes_reader(service, sync_production_layout)
     tools = KasmTools(
         ServiceContext(search=service, repository=service, catalog=service)  # type: ignore[arg-type]
     )
@@ -1080,7 +1088,7 @@ def test_target_agenda_segment_keeps_followup_speakers_without_repeated_bill_num
             source_url=str(row["PDF_LINK_URL"]),
         )
 
-    service.pipeline.sync = sync_segment  # type: ignore[method-assign]
+    replace_minutes_reader(service, sync_segment)
 
     result = service.explore_issue(INCIDENT_QUERY, limit=20)
 
@@ -1343,7 +1351,7 @@ def test_targeted_candidates_continue_until_exact_candidate_scope_is_checked(
             source_url=str(row["PDF_LINK_URL"]),
         )
 
-    service.pipeline.sync = sync_candidate  # type: ignore[method-assign]
+    replace_minutes_reader(service, sync_candidate)
 
     first = service.explore_issue(INCIDENT_QUERY, limit=20)
 
@@ -1388,7 +1396,7 @@ def test_named_measure_checks_all_four_candidates_despite_generic_limit_two(tmp_
             source_url=str(row["PDF_LINK_URL"]),
         )
 
-    service.pipeline.sync = sync_candidate  # type: ignore[method-assign]
+    replace_minutes_reader(service, sync_candidate)
 
     result = service.explore_issue(INCIDENT_QUERY, limit=20)
 
@@ -1427,7 +1435,7 @@ def test_warm_targeted_repeat_reuses_current_parser_rows(tmp_path) -> None:
             source_url=str(row["PDF_LINK_URL"]),
         )
 
-    service.pipeline.sync = sync_once  # type: ignore[method-assign]
+    replace_minutes_reader(service, sync_once)
 
     service.explore_issue(INCIDENT_QUERY, limit=20)
     assert sync_count == 3
@@ -1443,7 +1451,7 @@ def test_warm_targeted_repeat_reuses_current_parser_rows(tmp_path) -> None:
     database.connection.commit()
     reparsed = service.explore_issue(INCIDENT_QUERY, limit=20)
 
-    assert PARSER_VERSION == "korea-rules-v8"
+    assert PARSER_VERSION == "korea-rules-v9"
     assert sync_count == 6
     assert reparsed["live_refresh"]["minutes_cache_reused"] == 0
     assert reparsed["live_refresh"]["minutes_ingested"] == 3
@@ -1459,17 +1467,17 @@ def test_incident_alias_stops_starting_work_after_aggregate_deadline(tmp_path) -
     database = Database(tmp_path / "incident-deadline.sqlite3")
     database.initialize()
     client = IncidentClient()
-    ticks = iter(float(value) for value in range(0, 1000, 50))
+    ticks = count(0, 50)
     service = LiveAssemblyServices(
         database,
         client=client,  # type: ignore[arg-type]
         fetcher=None,  # type: ignore[arg-type]
         targeted_deadline_seconds=120,
-        monotonic=lambda: next(ticks),
+        monotonic=lambda: float(next(ticks)),
         now=lambda: datetime(2026, 8, 23, tzinfo=UTC),
     )
     synced: list[dict[str, Any]] = []
-    service.pipeline.sync = lambda row: synced.append(dict(row))  # type: ignore[method-assign]
+    replace_minutes_reader(service, lambda row: synced.append(dict(row)))
 
     result = service.explore_issue(INCIDENT_QUERY, limit=20)
 
@@ -1507,7 +1515,7 @@ def test_registry_hint_is_not_reported_as_live_bill_verification(tmp_path) -> No
             source_url=str(row["PDF_LINK_URL"]),
         )
 
-    service.pipeline.sync = sync_incident  # type: ignore[method-assign]
+    replace_minutes_reader(service, sync_incident)
 
     result = service.explore_issue(INCIDENT_QUERY, limit=20)
 
