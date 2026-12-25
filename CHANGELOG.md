@@ -4,6 +4,12 @@
 
 ### Changed
 
+- `get_research_status` and `get_research_page` no longer repeat every gap string of the coverage
+  ledger. A finished run over eight committee sittings answered each status poll and each evidence
+  page with 2.8 million characters; the same status is now about 9,000. `coverage.gap_summary` lists
+  each kind of gap once with its record count, the axes it touches, its meaning, and an example, and
+  sources that were not read come first. Each axis keeps `gap_reason_count` and `gap_reasons_hash`.
+  **Clients that read `coverage.evidence.*.gap_reasons` must read `coverage.gap_summary`.**
 - `explore_issue` answers in 2,000-10,000 characters instead of 50,000-90,000. The new default,
   `detail="standard"`, holds the bills, up to 12 leading remarks grouped by meeting with their
   official links, what was checked and what was not, and a list of the other remarks. `detail="full"`

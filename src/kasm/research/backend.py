@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Any, Protocol, runtime_checkable
 
+from .coverage_view import public_coverage
 from .documents import OfficialDocumentStore
 from .engine import DerivedResearchStatus, ResearchEngine
 from .jobs import JobStatus
@@ -135,7 +136,7 @@ class DurableResearchBackend:
         if summary is not None:
             warning_codes = [] if coverage_complete else ["coverage_incomplete"]
             coverage_value = payload.get("coverage")
-            coverage = dict(coverage_value) if isinstance(coverage_value, dict) else {}
+            coverage = public_coverage(coverage_value) if isinstance(coverage_value, dict) else {}
             coverage.update(
                 {
                     "state": "complete" if coverage_complete else "partial",
@@ -453,7 +454,12 @@ class DurableResearchBackend:
             page_size=page_size,
         )
         if page is not None:
-            return page
+            coverage = page.get("coverage")
+            if not isinstance(coverage, dict):
+                return page
+            # The page is one of hundreds.  Repeating every gap string of the
+            # ledger on each of them hid the evidence behind megabytes.
+            return {**page, "coverage": public_coverage(coverage)}
         # A result page is published only after every compact index shard is
         # durable.  Keep the error stage-specific instead of loading the giant
         # source-text snapshot as a hidden slow-path.
