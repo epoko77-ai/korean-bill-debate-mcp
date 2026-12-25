@@ -512,11 +512,11 @@ class KasmTools:
                 {"research_id": research_id, "page_size": 20},
                 ko=(
                     "핵심 자료와 법안·회의·문서 전체 지도를 먼저 읽으세요. partial이면 "
-                    "coverage의 누락 사유를 반드시 밝히세요."
+                    "coverage.gap_summary의 누락 사유를 종류별로 밝히세요."
                 ),
                 en=(
                     "Read the core-first map of every bill, meeting, and document. If status "
-                    "is partial, disclose every coverage gap."
+                    "is partial, disclose each kind of gap in coverage.gap_summary."
                 ),
             )
         elif status in {"failed", "expired"}:
@@ -837,8 +837,14 @@ class KasmTools:
             payload["next_action"] = _next_action(
                 None,
                 {},
-                ko="coverage의 모든 누락 사유를 밝히고 부분 조사 결과로만 답하세요.",
-                en="Disclose every coverage gap and present only a partial research result.",
+                ko=(
+                    "coverage.gap_summary의 누락 사유를 종류별로 밝히고 부분 조사 결과로만 "
+                    "답하세요."
+                ),
+                en=(
+                    "Disclose each kind of gap in coverage.gap_summary and present only a partial "
+                    "research result."
+                ),
             )
         else:
             payload["next_action"] = _next_action(

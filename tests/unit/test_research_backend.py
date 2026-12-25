@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -520,6 +521,41 @@ def test_final_overview_and_status_share_complete_partial_truth_table(tmp_path) 
             assert payload["pending_total_known"] is True
             assert payload["coverage"]["complete"] is expected_complete
             assert payload["coverage"]["state"] == ("complete" if expected_complete else "partial")
+
+
+def test_finished_status_and_pages_stay_small_when_the_ledger_names_every_gap(tmp_path) -> None:
+    base = snapshot()
+    reasons = tuple(
+        f"evidence_graph:missing_bill:agenda:kna:22:committee:2024-09-09:{index:06d}:absent"
+        for index in range(5_000)
+    )
+    value = ResearchSnapshot(
+        base.research_id,
+        base.contract,
+        base.index_revision,
+        base.build_sha,
+        CoverageLedger(
+            base.contract.evidence_types,
+            tuple(
+                EvidenceCoverage(item, None, 1, 1, gap_reasons=reasons)
+                for item in base.contract.evidence_types
+            ),
+        ),
+        base.evidence,
+    )
+    research = backend(tmp_path, Engine(value))
+
+    status = research.get_research_status("research_1")
+    page = research.get_research_page("research_1")
+
+    assert len(json.dumps(value.coverage.to_dict())) > 400_000
+    for payload in (status, page):
+        assert len(json.dumps(payload["coverage"], ensure_ascii=False)) < 2_000
+        assert payload["coverage"]["complete"] is False
+        assert payload["coverage"]["gap_summary"][0]["records"] == 5_000
+    assert status["status"] == "partial"
+    assert status["coverage"]["state"] == "partial"
+    assert len(page["evidence"]) == 1
 
 
 def test_final_empty_overview_is_explicit_and_preserves_source_zero_accounting(
