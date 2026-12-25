@@ -271,6 +271,42 @@ def test_threshold_rejections_preserve_partial_match_reason_and_score() -> None:
     assert resolved.bills.rejection_reason_counts == (("below_minimum_score", 1),)
 
 
+def test_a_full_statute_title_selects_that_law_only() -> None:
+    names = {
+        "2213407": "채용절차의 공정화에 관한 법률 일부개정법률안",
+        "2203724": "하도급거래 공정화에 관한 법률 일부개정법률안",
+        "2210000": "공공기관의 운영에 관한 법률 일부개정법률안",
+    }
+    bills = [
+        {"BILL_NO": number, "BILL_NAME": name, "PROPOSE_DT": "2025-10-01"}
+        for number, name in names.items()
+    ]
+    plan = plan_research("22대 국회의 채용절차의 공정화에 관한 법률 전수조사", as_of=AS_OF)
+
+    resolved = resolve_metadata_candidates(plan, collection(bills=bills))
+
+    assert [item.candidate_id for item in resolved.bills.accepted] == ["bill:2213407"]
+
+
+@pytest.mark.parametrize(
+    ("query", "accepted"), (("종부세 완화 전수조사", 1), ("규제 완화 전수조사", 2))
+)
+def test_an_action_word_selects_alone_only_when_no_subject_is_named(
+    query: str, accepted: int
+) -> None:
+    bills = [
+        {"BILL_NO": "2200001", "BILL_NAME": "종합부동산세법 일부개정법률안"},
+        {"BILL_NO": "2200002", "BILL_NAME": "소상공인 규제 완화에 관한 특별법안"},
+        {"BILL_NO": "2200003", "BILL_NAME": "행정규제 완화 기본법안"},
+    ]
+
+    resolved = resolve_metadata_candidates(
+        plan_research(query, as_of=AS_OF), collection(bills=bills)
+    )
+
+    assert resolved.bills.accepted_count == accepted
+
+
 def test_resolution_payload_preserves_every_decision_and_accounting() -> None:
     plan = plan_research("최근 AI 입법", as_of=AS_OF)
     metadata = collection(

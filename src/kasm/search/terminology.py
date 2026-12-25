@@ -135,6 +135,15 @@ class TerminologyRegistry:
         self.concepts = tuple(concepts)
         self._by_id = {concept.concept_id: concept for concept in self.concepts}
         self._surface_owner = surfaces
+        self._order = {concept.concept_id: at for at, concept in enumerate(self.concepts)}
+        # Exhaustive research runs every official title through the registry, so a
+        # surface is only searched for when its longest word is in the text at all.
+        self._matchers = tuple(
+            (concept, max(words, key=len).casefold(), _surface_pattern(surface))
+            for concept in self.concepts
+            for surface in (concept.canonical, *concept.equivalents)
+            if (words := _SURFACE_WORD.findall(surface))
+        )
 
     def expand(
         self,
@@ -273,17 +282,21 @@ class TerminologyRegistry:
 
     def _detect(self, text: str) -> tuple[_DetectedConcept, ...]:
         possible: list[_DetectedConcept] = []
-        for concept in self.concepts:
-            for surface in (concept.canonical, *concept.equivalents):
-                for match in _surface_pattern(surface).finditer(text):
-                    possible.append(
-                        _DetectedConcept(
-                            concept=concept,
-                            source_text=match.group(),
-                            start=match.start(),
-                            end=match.end(),
-                        )
+        folded = text.casefold()
+        for concept, word, pattern in self._matchers:
+            if word not in folded:
+                continue
+            for match in pattern.finditer(text):
+                possible.append(
+                    _DetectedConcept(
+                        concept=concept,
+                        source_text=match.group(),
+                        start=match.start(),
+                        end=match.end(),
                     )
+                )
+        if not possible:
+            return ()
         possible.sort(
             key=lambda item: (
                 -(item.end - item.start),
@@ -302,13 +315,14 @@ class TerminologyRegistry:
         return tuple(selected)
 
     def _concept_index(self, concept: TerminologyConcept) -> int:
-        return self.concepts.index(concept)
+        return self._order[concept.concept_id]
+
+
+_SURFACE_WORD: Final = re.compile(r"[0-9A-Za-z가-힣]+")
 
 
 def _surface_pattern(surface: str) -> re.Pattern[str]:
-    parts = re.findall(r"[0-9A-Za-z가-힣]+", surface)
-    if not parts:
-        return re.compile(r"(?!x)x")
+    parts = _SURFACE_WORD.findall(surface)
     body = r"[\s._·()/\-]*".join(re.escape(part) for part in parts)
     if parts[0][0].isascii():
         prefix = r"(?<![a-z0-9])"

@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
@@ -56,6 +57,11 @@ _SECRET_VALUE_PATTERNS = (
     re.compile(r"^gAAAA[A-Za-z0-9_-]{32,}$"),
     re.compile(r"^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$"),
     re.compile(r"(?i)(?:^|/)mcp/t/[A-Za-z0-9_-]{24,}(?:$|[/?#])"),
+)
+
+# One pass that lets ordinary text through: every check below needs one of these.
+_MAYBE_SECRET = re.compile(
+    r"(?i)^bearer\s|^sk-|^gAAAA|^eyJ|mcp/t/|^https?://|^[A-Za-z0-9_-]{80}"
 )
 
 
@@ -725,7 +731,10 @@ def _blob_pathnames(values: Iterable[Any]) -> tuple[str, ...]:
 def canonical_json(payload: Any) -> bytes:
     """Return stable UTF-8 JSON after recursively rejecting secret material."""
 
-    normalized = _normalize_json(payload, path="$", active=set(), depth=0)
+    return _dump_normalized(_normalize_json(payload, path="$", active=set(), depth=0))
+
+
+def _dump_normalized(normalized: Any) -> bytes:
     try:
         return json.dumps(
             normalized,
@@ -806,9 +815,10 @@ def _normalize_json(
     raise ValueError("artifact payload contains a non-JSON value")
 
 
-def _check_secret_field(name: str, value: Any) -> None:
+@lru_cache(maxsize=4096)
+def _classify_field_name(name: str) -> tuple[str, bool]:
     normalized = re.sub(r"[^a-z0-9]+", "_", name.casefold()).strip("_")
-    prohibited = bool(
+    return normalized, bool(
         normalized in _SECRET_FIELD_NAMES
         or normalized.endswith("_api_key")
         or (
@@ -819,6 +829,10 @@ def _check_secret_field(name: str, value: Any) -> None:
         or normalized.endswith("_capability")
         or normalized.startswith("credential_")
     )
+
+
+def _check_secret_field(name: str, value: Any) -> None:
+    normalized, prohibited = _classify_field_name(name)
     if normalized == "key" and isinstance(value, str):
         prohibited = len(value.strip()) >= 16 and value.strip().casefold() not in _REDACTED_VALUES
     if prohibited:
@@ -827,6 +841,8 @@ def _check_secret_field(name: str, value: Any) -> None:
 
 def _check_secret_string(value: str, path: str) -> None:
     stripped = value.strip()
+    if not _MAYBE_SECRET.search(stripped):
+        return
     if any(pattern.search(stripped) for pattern in _SECRET_VALUE_PATTERNS):
         raise SecretMaterialError("artifact contains prohibited credential material")
     if re.fullmatch(r"[A-Za-z0-9_-]{80,}", stripped) and not re.fullmatch(
@@ -863,7 +879,8 @@ def _encode_artifact(
     if logical_key is not None:
         _validate_logical_key(logical_key)
     normalized = _normalize_json(payload, path="$", active=set(), depth=0)
-    content_hash = canonical_hash(normalized)
+    # The payload was checked and copied above, so it is serialized as it stands.
+    content_hash = hashlib.sha256(_dump_normalized(normalized)).hexdigest()
     envelope = {
         "schema_version": _SCHEMA_VERSION,
         "research_id": research_id,
@@ -872,7 +889,7 @@ def _encode_artifact(
         "content_hash": content_hash,
         "payload": normalized,
     }
-    encoded = canonical_json(envelope)
+    encoded = _dump_normalized(envelope)
     object_path = _object_path(research_id, kind, content_hash, logical_key)
     return encoded, ArtifactRef(
         research_id=research_id,
@@ -907,9 +924,10 @@ def _decode_artifact(raw: bytes, *, expected_path: str) -> StoredArtifact:
         logical_key = logical_value
         stored_hash = raw_hash
         payload = envelope["payload"]
-        if canonical_json(envelope) != raw:
+        normalized = _normalize_json(envelope, path="$", active=set(), depth=0)
+        if _dump_normalized(normalized) != raw:
             raise ArtifactIntegrityError("stored artifact JSON is not canonical")
-        actual_hash = canonical_hash(payload)
+        actual_hash = hashlib.sha256(_dump_normalized(normalized["payload"])).hexdigest()
     except SecretMaterialError:
         raise ArtifactIntegrityError("stored artifact contains prohibited material") from None
     except (KeyError, TypeError, ValueError):

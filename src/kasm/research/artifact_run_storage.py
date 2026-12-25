@@ -108,7 +108,10 @@ _FIRST_PAGE_PREVIEW_READY_KEY: Final = "run/first-page-preview-ready-v1"
 # while a crashed finalizer is recovered promptly instead of stalling for ten
 # minutes.
 _FINALIZATION_CLAIM_LEASE_SECONDS: Final = 330
-_FINALIZATION_CLAIM_GENERATIONS: Final = 64
+# A phase that cannot be assembled in this many full function runs never will be.
+# More generations only hide the failure: 64 of them kept a doomed run busy for six hours.
+_FINALIZATION_CLAIM_GENERATIONS: Final = 6
+_CACHED_GATEWAYS: Final = 16
 
 _ALLOWED_TYPE_MODULES: Final = (
     "kasm.adapters.korea.client",
@@ -170,6 +173,7 @@ class ArtifactResearchRunStore:
         self._now = now or (lambda: datetime.now(UTC))
         self._page_read_concurrency = page_read_concurrency
         self._lock = threading.RLock()
+        self._gateways: dict[str, GatewayPlanState] = {}
 
     def put_gateway(self, research_id: str, state: GatewayPlanState) -> GatewayPlanState:
         if state.job.id != research_id:
@@ -2309,6 +2313,10 @@ class ArtifactResearchRunStore:
         )
 
     def _get_gateway_any(self, research_id: str) -> GatewayPlanState | None:
+        # The plan is written once and never changes, yet every page read and write
+        # checks it. Re-reading it made up most Blob requests of a broad run.
+        if (known := self._gateways.get(research_id)) is not None:
+            return known
         value = self._get_fixed(
             research_id,
             ArtifactKind.PLAN,
@@ -2320,6 +2328,10 @@ class ArtifactResearchRunStore:
         state = self._expect(value, GatewayPlanState, "gateway")
         if state.job.id != research_id:
             raise ResearchRunStorageError("gateway research binding is invalid")
+        with self._lock:
+            if len(self._gateways) >= _CACHED_GATEWAYS:
+                self._gateways.pop(next(iter(self._gateways)))
+            self._gateways[research_id] = state
         return state
 
     def _get_discovery_readiness(

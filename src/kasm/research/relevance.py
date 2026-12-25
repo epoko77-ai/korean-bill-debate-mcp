@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import StrEnum
 from functools import lru_cache
@@ -90,6 +90,11 @@ _GENERIC_TERMS: Final = frozenset(
         "입법",
         "자료",
         "전체",
+        "전건",
+        "전수",
+        "전부",
+        "모두",
+        "빠짐없이",
         "의원",
         "대표",
         "대표발의",
@@ -357,6 +362,17 @@ class RelevanceCriteria:
 
         return tuple(expansion.reason for expansion in self.terminology_expansions)
 
+    def without_lone_actions(self) -> RelevanceCriteria:
+        """Drop 완화 or 처벌 as a term of its own when the query also names a subject.
+
+        By itself it would accept every bill that eases or punishes something.
+        """
+
+        subjects = tuple(term for term in self.issue_terms if not is_policy_action(term))
+        if not (subjects or self.statute_terms):
+            return self
+        return replace(self, issue_terms=subjects)
+
     @classmethod
     def from_query(
         cls,
@@ -373,9 +389,18 @@ class RelevanceCriteria:
         date_to: date | None = None,
         bill_date_basis: BillDateBasis | None = None,
         minimum_score: int = DEFAULT_MINIMUM_SCORE,
+        full_title: str | None = None,
     ) -> RelevanceCriteria:
-        """Build criteria while conservatively extracting known query concepts."""
+        """Build criteria while conservatively extracting known query concepts.
 
+        ``full_title`` is a statute title inside the query that official titles confirm. It
+        is one term: its words apart (공정화, 특별법) also name many other statutes.
+        """
+
+        subject = query
+        if full_title is not None:
+            statute_terms = (*statute_terms, full_title)
+            subject = query.replace(full_title, " ")
         terminology = LEGAL_TERMINOLOGY.expand(query, include_related=True)
         extracted_proposers = extract_proposer_query_scope(query)
         representative_names = _distinct(
@@ -391,7 +416,7 @@ class RelevanceCriteria:
             for name in (*proposer_names, *extracted_proposers.proposer_names)
             if name not in role_specific
         )
-        normalized_query = _normalize_text(query)
+        normalized_query = _normalize_text(subject)
         extracted_numbers = tuple(_BILL_NUMBER.findall(query))
         extracted_statutes = tuple(_STATUTE.findall(normalized_query))
         equivalent_statutes = tuple(
@@ -426,7 +451,7 @@ class RelevanceCriteria:
             and expansion.category is TermCategory.ISSUE
         )
         literal_issues = _literal_issue_terms(
-            query,
+            subject,
             excluded=(
                 *statute_terms,
                 *extracted_statutes,
@@ -440,18 +465,20 @@ class RelevanceCriteria:
                 *any_names,
             ),
         )
+        all_statutes = _meaningful_terms(
+            (*statute_terms, *extracted_statutes, *equivalent_statutes)
+        )
+        # The registry improves known legal synonyms, but it is not a list
+        # of subjects this MCP is allowed to research.  Preserve vetted
+        # Korean literals as first-class issue terms so an unfamiliar
+        # topic (for example 딥페이크, 플랫폼 노동, or 기후 적응) is not
+        # rejected merely because it is absent from the curated registry.
+        all_issues = _meaningful_terms((*issue_terms, *equivalent_issues, *literal_issues))
         return cls(
             query=query,
             bill_numbers=_distinct((*bill_numbers, *extracted_numbers)),
-            statute_terms=_meaningful_terms(
-                (*statute_terms, *extracted_statutes, *equivalent_statutes)
-            ),
-            # The registry improves known legal synonyms, but it is not a list
-            # of subjects this MCP is allowed to research.  Preserve vetted
-            # Korean literals as first-class issue terms so an unfamiliar
-            # topic (for example 딥페이크, 플랫폼 노동, or 기후 적응) is not
-            # rejected merely because it is absent from the curated registry.
-            issue_terms=_meaningful_terms((*issue_terms, *equivalent_issues, *literal_issues)),
+            statute_terms=all_statutes,
+            issue_terms=all_issues,
             related_statute_terms=_meaningful_terms(related_statutes),
             related_issue_terms=_meaningful_terms(related_issues),
             committees=resolved_committees,
@@ -482,6 +509,8 @@ class RelevanceResult:
 
 @dataclass(frozen=True, slots=True)
 class _CandidateText:
+    """Match keys of the three text sources of one candidate."""
+
     title: str
     agenda: str
     body: str
@@ -744,9 +773,9 @@ def _candidate_text(candidate: Mapping[str, object]) -> _CandidateText:
             else:
                 agenda_parts.append(_string(item))
     return _CandidateText(
-        title=_normalize_text(_field_text(candidate, _TITLE_FIELDS)),
-        agenda=_normalize_text(" ".join(part for part in agenda_parts if part)),
-        body=_normalize_text(_field_text(candidate, _BODY_FIELDS)),
+        title=_match_key(_normalize_text(_field_text(candidate, _TITLE_FIELDS))),
+        agenda=_match_key(_normalize_text(" ".join(part for part in agenda_parts if part))),
+        body=_match_key(_normalize_text(_field_text(candidate, _BODY_FIELDS))),
     )
 
 
@@ -988,7 +1017,7 @@ def _best_source(term: str, texts: _CandidateText, weights: Mapping[str, int]) -
     matches = [
         source
         for source in ("title", "agenda", "body")
-        if term in _match_key(getattr(texts, source))
+        if term in getattr(texts, source)
     ]
     return max(matches, key=weights.__getitem__) if matches else None
 
@@ -1086,6 +1115,12 @@ def _nonoverlapping_related(related: Sequence[str], exact: Sequence[str]) -> tup
         for term in related
         if not any(term in exact_term or exact_term in term for exact_term in exact)
     )
+
+
+def title_key(title: str) -> str:
+    """Return the form in which an official title and a query term are compared."""
+
+    return _match_key(_normalize_text(title))
 
 
 def is_policy_action(term: str) -> bool:

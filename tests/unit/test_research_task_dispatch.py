@@ -397,7 +397,11 @@ def test_engine_failure_log_contains_only_bounded_structured_diagnostics(
     ]
     assert len(records) == 1
     record = records[0]
-    assert record.getMessage() == "research_task_dispatch_failed"
+    # The hosted log shows only the message, so the cause has to be in it.
+    assert record.getMessage() == (
+        "research_task_dispatch_failed "
+        "class=RuntimeError stage=collect_metadata work=metadata_page delivery=7"
+    )
     assert record.exception_class == "RuntimeError"
     assert record.task_stage == "collect_metadata"
     assert record.work_kind == "metadata_page"
