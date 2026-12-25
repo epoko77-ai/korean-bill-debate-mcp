@@ -430,7 +430,7 @@ def main(
                     "include_context": not args.no_context,
                 }
             )
-            payload = tools.search_speeches(args.query, **kwargs)
+            payload = tools.search_speeches(args.query, detail="full", **kwargs)
             _print_demo(
                 payload, tools.explore_issue("인공지능", detail="audit")
             ) if args.command == "demo" else _print(payload)

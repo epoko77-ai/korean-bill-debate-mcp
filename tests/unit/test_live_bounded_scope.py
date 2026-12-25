@@ -1044,7 +1044,8 @@ def test_doctornow_production_layout_survives_to_answer_brief(tmp_path) -> None:
         for item in brief["stages"]["standing_committee"]["evidence"]
         if item.get("speaker") == "박주민"
     )
-    assert standing_outcome["attribution"]["state"] == "exact_measure_discussion_segment"
+    # The chair names the bill in the vote, which singles it out among the three on the table.
+    assert standing_outcome["attribution"]["state"] == "exact_bill_number_in_turn_or_agenda"
     assert standing_outcome["attribution"]["segment_kind"] == "outcome"
     assert not {"보건복지부제2차관", "보건복지부장관", "보건복지위원장대리"}.intersection(
         item.get("speaker")
@@ -1464,7 +1465,7 @@ def test_warm_targeted_repeat_reuses_current_parser_rows(tmp_path) -> None:
     database.connection.commit()
     reparsed = service.explore_issue(INCIDENT_QUERY, limit=20)
 
-    assert PARSER_VERSION == "korea-rules-v9"
+    assert PARSER_VERSION == "korea-rules-v10"
     assert sync_count == 6
     assert reparsed["live_refresh"]["minutes_cache_reused"] == 0
     assert reparsed["live_refresh"]["minutes_ingested"] == 3

@@ -90,9 +90,9 @@ class LexicalSearch:
         return [dict(row) for row in rows]
 
     def single_bill_agendas(self, filters: SearchFilters | None = None) -> list[tuple[str, str]]:
-        """Return each ``(meeting_id, agenda)`` that covers exactly one numbered bill.
+        """Return each ``(meeting_id, agenda)`` that covers one bill, or bills on one law.
 
-        Bills examined together share one agenda label, which cannot tell them apart.
+        "복수 의사일정" labels a block of different laws, which cannot be told apart.
         """
 
         clauses, parameters = _filter_clauses(filters or SearchFilters())
@@ -100,7 +100,7 @@ class LexicalSearch:
             f"""SELECT DISTINCT s.meeting_id, s.agenda
                 FROM speeches s JOIN meetings m ON m.id = s.meeting_id
                 WHERE {" AND ".join((
-                    "s.agenda GLOB '[0-9]*'",
+                    "(s.agenda GLOB '[0-9]*' OR s.agenda LIKE '의사일정 제%')",
                     "(s.agenda LIKE '%법률안%' OR s.agenda LIKE '%법안%')",
                     *clauses,
                 ))}

@@ -390,6 +390,13 @@ bounded 경로로 되돌립니다. `start_research`가 durable 작업을 만드�
 `standard`에서 빠진 발언은 `more`에 건수와 목록으로 나오고 `get_speech(speech_id)`로 전문을
 엽니다. 웹 워크스페이스와 `kbd research`는 이전과 같은 `audit` 형태를 씁니다.
 
+`search_speeches`도 기본은 짧은 형태(약 6천 자)입니다. 발언 전문과 앞뒤 발언까지 모두 받으려면
+`detail="full"`을 쓰세요.
+
+발언자는 직책과 함께 나옵니다. 청문회 증인으로 나온 장관은 회의록 끝의 출석자 명단을 이용해
+`조규홍(증인·보건복지부장관)`처럼 적습니다. 여러 법안을 함께 심사한 자리에서는 위원장의 안내를
+따라가 발언마다 법안(`agenda`)을 붙이고, 구분할 수 없는 발언은 건수를 `limits`에 밝힙니다.
+
 `v1.1.3`에는 내용 주소화된 corpus revision을 연결하는 선택 경로가 들어 있지만, **전체 공식
 자료 corpus를 공개 운영 환경에 구축·배포하고 전수 검증하는 작업은 아직 끝나지 않았습니다.**
 corpus revision이 없거나 조사 범위 전체를 증명하지 못하면 broad query를 `complete`로

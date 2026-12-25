@@ -12,10 +12,10 @@ from dataclasses import asdict, dataclass, is_dataclass
 from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 from kasm.core.answer_brief import build_answer_brief, build_synthesis_completion_check
-from kasm.core.issue_digest import DetailLevel, build_issue_digest
+from kasm.core.issue_digest import DetailLevel, build_issue_digest, build_speech_digest
 from kasm.core.quality import issue_quality
 from kasm.core.response_budget import enforce_bounded_response_budget
 from kasm.core.transport_projection import compact_answer_transport
@@ -177,8 +177,13 @@ class KasmTools:
         include_context: bool = True,
         korean_query: str | None = None,
         minutes_offset: int = 0,
+        detail: Literal["standard", "full"] = "standard",
     ) -> dict[str, Any]:
         """Search official speeches in Korean or English.
+
+        The default answer quotes the part of each speech that is on the subject, with the
+        speaker, office, date and official link. ``detail="full"`` returns the complete speeches
+        with the ones before and after; ``get_speech`` opens a single one.
 
         Source records are Korean. For an English request, optionally provide concise Korean search
         terms in korean_query; otherwise the built-in legislative glossary supplies common terms.
@@ -194,6 +199,8 @@ class KasmTools:
             raise ValueError("limit must be between 1 and 100")
         if minutes_offset < 0:
             raise ValueError("minutes_offset must be non-negative")
+        if detail not in {"standard", "full"}:
+            raise ValueError("detail must be 'standard' or 'full'")
         filters = {
             "assembly_term": assembly_term,
             "committee": korean_committee(committee),
@@ -233,7 +240,9 @@ class KasmTools:
         if isinstance(refresh, dict):
             response["live_refresh"] = to_jsonable(refresh)
             response["research_pagination"] = _research_pagination(refresh)
-        return response
+        if detail == "full":
+            return response
+        return build_speech_digest(response, terms=query_terms(prepared.search_query))
 
     def get_speech(self, speech_id: str) -> dict[str, Any]:
         result = _invoke(self.services.repository, ("get_speech", "get"), speech_id)

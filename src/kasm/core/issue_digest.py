@@ -65,6 +65,8 @@ _SHAPES: Final = {
     ),
 }
 _MIN_PASSAGE_CHARS: Final = 240
+_SEARCH_PASSAGE_CHARS: Final = 450
+_CONTEXT_CHARS: Final = 120
 _LISTED_CHARS: Final = 60
 _MIN_PER_STAGE: Final = 2
 _MAX_PER_SPEAKER: Final = 3
@@ -78,6 +80,10 @@ _STANCE: Final = re.compile(r"반대|찬성|동의")
 _NUMBERED: Final = re.compile(
     r"(?:첫째|둘째|셋째|넷째|다섯째|(?:첫|두|세|네|다섯)\s?번째|마지막으로)(?:는|로)?[,\s]"
 )
+_INVITED: Final = frozenset({"증인", "참고인", "진술인", "공술인"})
+_JOINT: Final = "복수 의사일정"
+_AGENDA_NUMBER: Final = re.compile(r"^(?:\d{1,3}\.\s*|의사일정 제\d+항~제\d+항\s*)")
+_BILL_NUMBER_NOTE: Final = re.compile(r"\s*\(의안번호[^()]*\)?|\s*·{3,}.*$")
 _TITLE_DATE: Final = re.compile(r"\s*\(\d{4}년 \d{2}월 \d{2}일\)$")
 
 
@@ -111,9 +117,112 @@ def build_issue_digest(
             detail=detail,
             unseen=sum(row["remarks_found"] for row in checked) - len(shown),
         ),
-        "limits": _limits(payload),
+        "limits": [
+            *_limits(payload),
+            *(_joint_limits(shown) if payload.get("target_resolution") else ()),
+        ],
     }
     return {name: value for name, value in digest.items() if value not in ([], {}, None)}
+
+
+def build_speech_digest(payload: Mapping[str, Any], *, terms: Iterable[str]) -> dict[str, Any]:
+    """Return the readable form of a speech search: what was said, by whom, and where.
+
+    The complete results carry every speech in full, both neighbouring speeches in full, and
+    the fields of the search index. Ten results came to about 20,000 characters.
+    """
+
+    asked = tuple(terms)
+    rows = _mappings(payload.get("results"))
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        words = tuple(str(term) for term in row.get("matched_terms") or ()) or asked
+        result = {
+            "speech_id": row.get("speech_id"),
+            "speaker": speaker_label(
+                row.get("speaker"), row.get("speaker_role"), row.get("organization")
+            ),
+            "date": row.get("date"),
+            "meeting": _TITLE_DATE.sub("", str(row.get("meeting") or row.get("committee") or "")),
+            **_agenda(row.get("agenda")),
+            "said": passage(str(row.get("text") or ""), words, _SEARCH_PASSAGE_CHARS),
+            "official_source": row.get("official_source"),
+        }
+        if before := str(row.get("context_before") or ""):
+            result["previous_remark"] = passage(before, words, _CONTEXT_CHARS)
+        results.append({name: value for name, value in result.items() if value})
+    pagination = _mapping(payload.get("research_pagination"))
+    how = [
+        "발언 전문은 get_speech(speech_id)",
+        "앞뒤 문답은 get_speech_context(speech_id)",
+        '검색 결과를 전문으로 모두 받으려면 search_speeches(같은 질문, detail="full")',
+    ]
+    more: dict[str, Any] = {}
+    if (offset := pagination.get("next_minutes_offset")) is not None:
+        more["unread_meetings"] = _unread(payload)
+        more["next_minutes_offset"] = offset
+        how.append("남은 회의는 search_speeches(같은 질문, minutes_offset=next_minutes_offset)")
+    more["how"] = " / ".join(how)
+    digest = {
+        name: value
+        for name, value in payload.items()
+        if name not in {"results", "live_refresh", "research_pagination", "selection"}
+    }
+    digest["results"] = results
+    digest["more"] = more
+    digest["limits"] = [
+        f"관련도가 높은 발언 {len(results)}건이며, 전체 목록이 아닙니다.",
+        *_limits({**payload, "speeches": rows}),
+    ]
+    return digest
+
+
+def speaker_label(name: Any, role: Any, organization: Any) -> str:
+    """Name a speaker with the office they hold, as the minutes print it.
+
+    A minister who testifies is a 증인 in the debate and holds an office in the attendance list.
+    """
+
+    person = str(name or "발언자 미상")
+    title = re.sub(r"\s+", "", str(role or ""))
+    office = " ".join(str(organization or "").split())
+    if not office:
+        return f"{person}({title})" if title else person
+    if title in _INVITED:
+        return f"{person}({title}·{office})"
+    if title and not _letters(office).endswith(title):
+        office += title
+    return f"{person}({office})"
+
+
+def _agenda(value: Any) -> dict[str, str]:
+    """Return the bill under discussion, when the minutes single one out."""
+
+    agenda = str(value or "")
+    if agenda.startswith(_JOINT):
+        return {}
+    title = _AGENDA_NUMBER.sub("", agenda)
+    title = _BILL_NUMBER_NOTE.sub("", title).strip()
+    return {"agenda": title} if title else {}
+
+
+def _unread(payload: Mapping[str, Any]) -> int:
+    """Return how many of the meetings that were found have not been read."""
+
+    return max(
+        _integer(_mapping(payload.get(name)).get("unselected_candidate_count"))
+        for name in ("research_pagination", "live_refresh")
+    )
+
+
+def _joint_limits(shown: Sequence[_Remark]) -> list[str]:
+    count = sum(str(item.evidence.get("agenda") or "").startswith(_JOINT) for item in shown)
+    if not count:
+        return []
+    return [
+        f"발언 {count}건은 여러 안건을 함께 다룬 자리에서 나와, 어느 법안에 대한 말인지 "
+        "발언 내용으로 확인해야 합니다."
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,12 +234,15 @@ class _Remark:
     terms: tuple[str, ...]
     rank: int
     weight: float
+    elsewhere: bool = False
 
     @property
     def speaker(self) -> str:
-        name = str(self.evidence.get("speaker") or "발언자 미상")
-        role = str(self.evidence.get("role") or "").strip()
-        return f"{name}({role})" if role else name
+        return speaker_label(
+            self.evidence.get("speaker"),
+            self.evidence.get("role"),
+            self.evidence.get("organization"),
+        )
 
 
 def _remarks(
@@ -166,6 +278,12 @@ def _remarks(
                 continue
             text = texts.get(speech_id) or str(item.get("excerpt_verbatim") or "")
             words = (*(terms if named else matched.get(speech_id) or terms), *titles)
+            # Several bills were on the table and nothing said points to the one asked for.
+            elsewhere = (
+                named
+                and str(item.get("agenda") or "").startswith(_JOINT)
+                and not any(_letters(word) in _letters(text) for word in words)
+            )
             found[speech_id] = _Remark(
                 speech_id=speech_id,
                 stage=str(stage),
@@ -173,7 +291,8 @@ def _remarks(
                 text=text,
                 terms=words,
                 rank=rank.get(speech_id, len(rank)),
-                weight=_weight(text, str(item.get("role") or ""), words),
+                weight=0.0 if elsewhere else _weight(text, str(item.get("role") or ""), words),
+                elsewhere=elsewhere,
             )
     return list(found.values())
 
@@ -194,7 +313,10 @@ def _weight(text: str, role: str, terms: tuple[str, ...]) -> float:
 def _select(remarks: Sequence[_Remark], limit: int, *, by_rank: bool) -> list[_Remark]:
     """Pick the leading remarks without dropping a stage or quoting one person throughout."""
 
-    ordered = sorted(remarks, key=lambda item: (item.rank if by_rank else 0, -item.weight))
+    ordered = sorted(
+        (item for item in remarks if not item.elsewhere),
+        key=lambda item: (item.rank if by_rank else 0, -item.weight),
+    )
     if len(ordered) <= limit:
         return ordered
     picked: list[_Remark] = []
@@ -248,6 +370,7 @@ def _discussions(
         meeting["remarks"].append(
             {
                 "speaker": item.speaker,
+                **_agenda(item.evidence.get("agenda")),
                 "said": passage(item.text, item.terms, passage_chars),
                 "speech_id": item.speech_id,
             }
@@ -317,7 +440,7 @@ def _more(
     pagination = _mapping(payload.get("research_pagination"))
     offset = pagination.get("next_minutes_offset")
     if offset is not None:
-        more["unread_meetings"] = _integer(pagination.get("unselected_candidate_count"))
+        more["unread_meetings"] = _unread(payload)
         more["next_minutes_offset"] = offset
         how.append("남은 회의는 explore_issue(같은 질문, minutes_offset=next_minutes_offset)")
     more["how"] = " / ".join(how)
@@ -371,7 +494,6 @@ def _limits(payload: Mapping[str, Any]) -> list[str]:
     """State in plain words what this answer does not cover."""
 
     refresh = _mapping(payload.get("live_refresh"))
-    pagination = _mapping(payload.get("research_pagination"))
     limits: list[str] = []
     if _mapping(payload.get("compatibility")).get("entrypoint") == "start_research":
         limits.append(
@@ -397,7 +519,7 @@ def _limits(payload: Mapping[str, Any]) -> list[str]:
     by_agenda = (
         _mapping(refresh.get("temporal_scope")).get("candidate_basis") == "agenda_title_topic"
     )
-    unread = _integer(pagination.get("unselected_candidate_count"))
+    unread = _unread(payload)
     if unread and (by_agenda or payload.get("target_resolution")):
         limits.append(f"찾은 회의 중 {unread}건은 아직 읽지 않았습니다.")
     elif unread:
@@ -539,4 +661,4 @@ def _integer(value: Any) -> int:
     return value if isinstance(value, int) else 0
 
 
-__all__ = ["DetailLevel", "build_issue_digest", "passage"]
+__all__ = ["DetailLevel", "build_issue_digest", "build_speech_digest", "passage", "speaker_label"]
