@@ -176,6 +176,8 @@ _AGENDA_SPEECH_LIMIT = 40
 _BRIEF_REMARK_CHARS = 40
 _MIN_ARGUMENT_CHARS = 14
 _REMARK_LIMIT = 16
+_RANKED_LIMIT = 100
+_RANKED_POOL = 5
 _BILL_INVENTORY_LIMIT = 50
 _SPEECH_INVENTORY_LIMIT = 50
 _LINK_INVENTORY_LIMIT = 100
@@ -234,6 +236,9 @@ class LocalServices:
         # inventory builders deliberately pass the complete cache row count so
         # the core selection can be accompanied by a lossless candidate map.
         limit = max(1, int(filters.get("limit", 10)))
+        # The index also covers the agenda, so "예, 맞습니다." under a matching title is a hit.
+        # Read further down the list and put the speeches that say something first.
+        wanted, limit = limit, limit * _RANKED_POOL if limit <= _RANKED_LIMIT else limit
         search_filters = _search_filters(filters)
         rows = (
             self.hybrid.search(
@@ -245,6 +250,14 @@ class LocalServices:
             if self.hybrid is not None
             else self.lexical.search(query, search_filters, candidate_limit=limit)
         )
+        if limit > wanted:
+            said = [term.casefold() for term in terms]
+            rows = sorted(
+                rows,
+                key=lambda row: not (
+                    _argues_something(row) and any(term in row["text"].casefold() for term in said)
+                ),
+            )[:wanted]
         include_context = filters.get("include_context", True)
         return self._speech_items(rows, terms, include_context=include_context)
 

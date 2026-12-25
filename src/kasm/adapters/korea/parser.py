@@ -6,12 +6,13 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from .joint_agenda import JointAgenda
 from .normalizer import normalize_name, normalize_organization, normalize_role, normalize_text
 
 # Increment whenever attribution-affecting parsing rules change.  Cache reuse
 # is keyed by this value; keeping v5 after the role-layout fixes caused hosted
 # requests to reuse stale speakers and miss otherwise recoverable turns.
-PARSER_VERSION = "korea-rules-v9"
+PARSER_VERSION = "korea-rules-v10"
 
 # Real transcripts most commonly use ○ or ◯, with optional spaces and a colon.
 _BULLET_MARKER = re.compile(
@@ -20,7 +21,13 @@ _BULLET_MARKER = re.compile(
 _COLON_MARKER = re.compile(
     r"(?m)^[ \t]*(?P<label>[가-힣A-Za-z][^\n:：]{1,50}?)\s*[:：]\s*(?P<inline>[^\n]*)"
 )
-_AGENDA = re.compile(r"^[ \t]*(?P<number>\d+)\.\s*(?P<title>.+)$", re.MULTILINE)
+# "40.5%로" broken over two lines is a figure, not item 40.
+_AGENDA = re.compile(r"^[ \t]*(?P<number>\d+)\.(?!\d)\s*(?P<title>.+)$", re.MULTILINE)
+_AGENDA_TITLE_END = re.compile(
+    r"(?:안|건|청원|질문|질의|보고|선거|선서|선출|연설|청문회|공청회|간담회|감사|조사|개회식)"
+    r"(?:\s*[(（·…].*)?[\s·\d]*$"
+)
+_MAX_AGENDA_TITLE_LINES = 3
 _TRAILING_BILL_AGENDA = re.compile(
     r"(?m)^[ \t]*\d+\.\s*[^\n]{2,180}?법률안[^\n]{0,120}?"
     r"(?:의안번호\s*\d{5,})"
@@ -37,6 +44,14 @@ _ATTENDANCE_LIST = re.compile(
 _CLOSING_NOTE = re.compile(
     r"(?m)^[ \t]*[（(][^()（）\n]{0,40}(?:산[ \t]*회|폐[ \t]*회)[ \t]*[)）][ \t]*$"
 )
+
+# "◯출석 증인" is followed by "조규홍(보건복지부장관)", and "◯정부 측 및 기타 참석자" by an
+# organization line and then "장관 정은경" lines.
+_ATTENDANCE_HEADING = re.compile(r"(?m)^[ \t]*[○◯●][ \t]*(?P<heading>[^\n]{2,40})$")
+_INVITED = frozenset({"증인", "참고인", "진술인", "공술인"})
+_INVITED_PERSON = re.compile(r"^(?P<name>[가-힣]{2,4})\s*[（(](?P<office>[^()（）]{2,60})[)）]$")
+_OFFICIAL_PERSON = re.compile(r"^(?P<post>\S(?:.{0,30}\S)?)\s+(?P<name>[가-힣]{2,4})$")
+_ORGANIZATION_LINE = re.compile(r"^[가-힣A-Za-z0-9·]{2,30}$")
 
 _ROLE_SUFFIXES = (
     "소위원장",
@@ -279,7 +294,9 @@ class KoreaTranscriptParser:
                 or locator_prefix
             )
         result = ParseResult()
-        source = source[: _end_of_debate(source)]
+        end_of_debate = _end_of_debate(source)
+        invited, officials = _attendance_offices(source[end_of_debate:])
+        source = source[:end_of_debate]
         matches = self._markers(source)
         if not matches:
             excerpt = normalize_text(source)[:160]
@@ -309,6 +326,7 @@ class KoreaTranscriptParser:
         # speaker as their agenda creates false bill links. Advance agenda state
         # only across speaker boundaries and represent multi-item blocks honestly.
         current_agenda: str | None = None
+        joint: JointAgenda | None = None
         previous_boundary = 0
         for index, marker in enumerate(matches):
             end = matches[index + 1].start() if index + 1 < len(matches) else len(source)
@@ -353,6 +371,11 @@ class KoreaTranscriptParser:
                     body,
                     count=1,
                 )
+            if organization is None and role is not None:
+                if role in _INVITED:
+                    organization = invited.get(name)
+                elif (office := officials.get(name)) is not None and role in office[1]:
+                    organization = office[0]
             locator = f"{locator_prefix}:{marker.start()}-{end}"
             if not name:
                 result.failures.append(
@@ -372,13 +395,19 @@ class KoreaTranscriptParser:
                     )
                 )
                 continue
-            agenda_matches = list(_AGENDA.finditer(source, previous_boundary, marker.start()))
-            if len(agenda_matches) == 1:
-                current_agenda = _agenda_title(agenda_matches[0])
-            elif len(agenda_matches) > 1:
-                first = agenda_matches[0].group("number")
-                last = agenda_matches[-1].group("number")
-                current_agenda = f"복수 의사일정 제{first}항~제{last}항 일괄 심사"
+            agenda_matches = [
+                match
+                for match in _AGENDA.finditer(source, previous_boundary, marker.start())
+                # Someone who reads out "1. 특별검사 2. 특별검사보" does not change the agenda.
+                if joint is None or _is_agenda_item(source[match.start() : marker.start()])
+            ]
+            if agenda_matches:
+                joint = JointAgenda(
+                    ((int(item["number"]), _agenda_title(item)) for item in agenda_matches),
+                    joint.titles if joint is not None else None,
+                )
+            if joint is not None:
+                current_agenda = joint.agenda_of(role, body)
             proceeding = _PROCEEDING.match(body)
             result.speeches.append(
                 ParsedSpeech(
@@ -422,6 +451,42 @@ def _end_of_debate(source: str) -> int:
         return len(source)
     closing = [match.end() for match in _CLOSING_NOTE.finditer(source, 0, attendance)]
     return closing[-1] if closing else attendance
+
+
+def _attendance_offices(appendix: str) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+    """Read who the invited people and the officials are from the printed list.
+
+    A minister who testifies is labelled 증인 in the debate itself. Only this list says
+    which office they hold. A name that stands for two offices is left out.
+    """
+
+    invited: dict[str, set[str]] = {}
+    officials: dict[str, set[tuple[str, str]]] = {}
+    headings = list(_ATTENDANCE_HEADING.finditer(appendix))
+    for index, heading in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(appendix)
+        title = re.sub(r"\s+", "", heading["heading"])
+        lines = (normalize_text(line) for line in appendix[heading.end() : end].splitlines())
+        if title.removeprefix("출석") in _INVITED:
+            # A long office is broken over two lines inside its parentheses.
+            text = re.sub(r"[（(][^()（）]*", lambda part: part[0].replace("\n", " "),
+                          appendix[heading.end() : end])
+            for line in text.splitlines():
+                if (person := _INVITED_PERSON.match(normalize_text(line))) is not None:
+                    invited.setdefault(person["name"], set()).add(person["office"])
+        elif "참석자" in title or "정부위원" in title or "국무위원" in title:
+            organization: str | None = None
+            for line in lines:
+                if (person := _OFFICIAL_PERSON.match(line)) is not None:
+                    if organization is not None:
+                        entry = (organization, person["post"])
+                        officials.setdefault(person["name"], set()).add(entry)
+                elif _ORGANIZATION_LINE.match(line):
+                    organization = line
+    return (
+        {name: next(iter(found)) for name, found in invited.items() if len(found) == 1},
+        {name: next(iter(found)) for name, found in officials.items() if len(found) == 1},
+    )
 
 
 def _is_personal_name(value: str) -> bool:
@@ -523,7 +588,20 @@ def parse_transcript(
     return KoreaTranscriptParser().parse(source, locator_prefix=locator_prefix, metadata=metadata)
 
 
+def _is_agenda_item(text: str) -> bool:
+    """Return whether *text* opens with the title of an agenda item, which may be wrapped."""
+
+    title = ""
+    for index, line in enumerate(text.splitlines()[:_MAX_AGENDA_TITLE_LINES]):
+        if index and _AGENDA.match(line):
+            return False
+        title += line.strip()
+        if _AGENDA_TITLE_END.search(title):
+            return True
+    return False
+
+
 def _agenda_title(match: re.Match[str]) -> str:
     title = normalize_text(match.group("title"))
     title = re.sub(r"\s*·{3,}\s*\d+\s*$", "", title)
-    return f"{match.group('number')}. {title}"
+    return title

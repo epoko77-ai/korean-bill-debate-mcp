@@ -622,7 +622,8 @@ class LiveAssemblyServices:
         for raw in rows:
             row = dict(raw)
             agenda = str(row.get("agenda") or "").strip()
-            if not agenda or agenda.startswith("복수 의사일정"):
+            # Only a numbered label stands for one bill; the others cover several.
+            if not agenda[:1].isdigit():
                 continue
             observed_all = set(
                 _EXACT_BILL_NUMBER.findall(f"{agenda}\n{str(row.get('text') or '')}")

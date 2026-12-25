@@ -43,9 +43,33 @@
   hearing). An error can no longer leave a meeting that is only partly stored.
 - `live_refresh.elapsed_seconds` reports how long the bill search, the meeting search and the minutes
   took.
+- `search_speeches` answers in about 6,000 characters instead of 20,000: the part of each speech on
+  the subject, the speaker with their office, the bill under discussion and the official link.
+  Speeches that say something come before "예, 맞습니다." under a matching agenda title. **Clients
+  that read the complete speeches must now ask for `detail="full"`.**
+- Answers name the office of a speaker: "조규홍(증인·보건복지부장관)" instead of "조규홍(증인)". The
+  attendance list at the end of the minutes says which office a witness or an official holds. A name
+  listed with two offices is left open.
+- Tell apart bills that are examined together. The parser follows the announcements of the chair and
+  the expert ("의사일정 제16항부터 제17항까지 ... 심사하겠습니다"), and each quoted remark carries its
+  bill in `agenda`. Remarks made while several laws are open keep the joint label, and an answer says
+  how many there are. Stored minutes are parsed again once (`korea-rules-v10`).
 
 ### Fixed
 
+- Exhaustive research on a broad question finishes. Merging 24,000 candidates took longer than the
+  300 seconds a hosted function may run, so every attempt was cut off and the run gave up after six
+  hours. Search patterns are compiled once instead of per candidate and the plan is read once per
+  process, which takes the slowest merge to 8 seconds in a local run on official data. A merge that
+  is cut off six times now fails instead of retrying 64 times.
+- Exhaustive research on a law named by its full title selects that law. "채용절차의 공정화에 관한 법률"
+  also selected every bill with 공정화 or 절차 in its title (245 bills instead of 40). An action word
+  such as 완화 no longer selects bills by itself when the question names a subject.
+- A failed research task logs its cause in the message, which is all that the hosted log shows.
+- A remark on another bill of a joint debate no longer leads the answer on a named measure.
+- Chairs who close one item and open the next ("모두 심사한 후 의결하도록 하겠습니다") are no longer
+  quoted as evidence.
+- Figures broken over two lines ("40.5%") and lists read aloud are no longer taken for agenda items.
 - Exhaustive research no longer treats 관한 and 위한 as subjects. A question with the full title of a
   law ("... 공정화에 관한 법률") matched every law with such a title.
 - `get_speech` and `get_speech_context` open a remark on a server that has not read its minutes. A

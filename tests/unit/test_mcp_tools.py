@@ -81,7 +81,7 @@ def test_legacy_live_pagination_separates_window_from_overall_temporal_scope(
     search = LiveRefreshSearch()
     tools = KasmTools(ServiceContext(search, FakeRepository()))
 
-    response = tools.search_speeches("인공지능 입법")
+    response = tools.search_speeches("인공지능 입법", detail="full")
 
     pagination = response["research_pagination"]
     assert pagination["window_complete"] is True
