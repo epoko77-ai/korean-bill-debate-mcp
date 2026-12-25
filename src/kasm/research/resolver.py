@@ -13,6 +13,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+from kasm.search.law_names import full_law_titles
+
 from .collector import MetadataCollection, MetadataKind
 from .planner import ResearchPlan
 from .relevance import (
@@ -21,6 +23,7 @@ from .relevance import (
     RelevanceResult,
     evaluate_candidate,
     rank_relevance_results,
+    title_key,
 )
 
 
@@ -175,6 +178,7 @@ class MetadataCandidateResolver:
     def resolve(self, plan: ResearchPlan, collection: MetadataCollection) -> MetadataResolution:
         criteria = RelevanceCriteria.from_query(
             plan.contract.query,
+            full_title=_confirmed_full_title(plan.contract.query, collection.bills),
             bill_numbers=plan.contract.bill_numbers,
             committees=plan.contract.committees,
             representative_proposer_names=(plan.contract.representative_proposer_names),
@@ -183,7 +187,7 @@ class MetadataCandidateResolver:
             date_from=plan.contract.date_from,
             date_to=plan.contract.date_to,
             minimum_score=self.minimum_score,
-        )
+        ).without_lone_actions()
         self._require_exact_bills(criteria.bill_numbers, collection.bills)
         bills = _resolve_set(MetadataKind.BILL, collection.bills, criteria)
         if _has_proposer_scope(criteria):
@@ -219,6 +223,21 @@ class MetadataCandidateResolver:
         missing = tuple(number for number in requested if number not in available)
         if missing:
             raise ExactBillNotFoundError(missing)
+
+
+def _confirmed_full_title(query: str, bills: Sequence[Mapping[str, Any]]) -> str | None:
+    """Return the longest reading of a statute title in *query* that a bill carries."""
+
+    readings = full_law_titles(query)
+    if not readings:
+        return None
+    official = {
+        title_key(str(bill.get("BILL_NAME") or bill.get("bill_name") or "")) for bill in bills
+    }
+    return next(
+        (title for title in readings if any(title_key(title) in name for name in official)),
+        None,
+    )
 
 
 def accept_exact_corpus_candidates(

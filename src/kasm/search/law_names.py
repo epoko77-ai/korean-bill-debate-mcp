@@ -41,6 +41,14 @@ _PURPOSES: Final = (
 _KINDS: Final = ("특별", "특례", "기본", "임시")
 
 
+# "…에 관한 법률", "…을 위한 특별법": how the full title of a statute ends.
+_TITLE_END: Final = re.compile(r"(?:관한|위한)\s+(?:[가-힣]{2,4}\s*)?법(?:률)?(?![가-힣])")
+_TITLE_WORD: Final = re.compile(r"[0-9A-Za-z가-힣ㆍ·,]+")
+_TITLE_JOINTS: Final = frozenset({"및", "등", "등에", "등의", "또는", "하는", "과", "와"})
+_MAX_TITLE_WORDS: Final = 12
+_MIN_TITLE_NOUNS: Final = 2
+
+
 @dataclass(frozen=True, slots=True)
 class LawNameStep:
     """One official title search, and the topic words that replace the everyday name."""
@@ -77,6 +85,23 @@ def law_subject(name: str) -> str | None:
         return None
     subject = _without_ending(_without_ending(stem, _KINDS), _PURPOSES)
     return subject if subject != stem and len(subject) >= _MIN_SUBJECT_CHARS else None
+
+
+def full_law_titles(query: str) -> tuple[str, ...]:
+    """Return the readings of a full statute title in *query*, longest first.
+
+    Nothing in "환노위에서 다룬 채용절차의 공정화에 관한 법률" marks where the title begins, so
+    each possible beginning is a reading and the official titles decide. A reading keeps at
+    least two nouns: "공정화에 관한 법률" alone is the end of several unrelated statutes.
+    """
+
+    titles: list[str] = []
+    for end in _TITLE_END.finditer(query):
+        words = list(_TITLE_WORD.finditer(query, 0, end.start()))[-_MAX_TITLE_WORDS:]
+        nouns = [word.start() for word in words if word.group() not in _TITLE_JOINTS]
+        readings = nouns[: 1 - _MIN_TITLE_NOUNS] or nouns
+        titles.extend(query[start : end.end()] for start in readings)
+    return tuple(dict.fromkeys(titles))
 
 
 def _without_ending(stem: str, endings: tuple[str, ...]) -> str:

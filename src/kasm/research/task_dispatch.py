@@ -255,8 +255,13 @@ def _log_dispatch_failure(
         if isinstance(raw_work_kind, str) and raw_work_kind in _SAFE_WORK_KINDS
         else "unknown"
     )
+    # The hosted log shows the message only, so it names the cause itself.
     _LOGGER.error(
-        "research_task_dispatch_failed",
+        "research_task_dispatch_failed class=%s stage=%s work=%s delivery=%d",
+        exception_class,
+        task.stage.value,
+        work_kind,
+        delivery_count,
         extra={
             "exception_class": exception_class,
             "task_stage": task.stage.value,

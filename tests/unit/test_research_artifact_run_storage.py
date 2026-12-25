@@ -1048,7 +1048,6 @@ def test_fixed_hot_reads_are_size_invariant_and_routes_are_exhaustive(
             assert getter() is not None
             expected_ready = "run/document-ready" if label == "document" else "run/discovery-ready"
             assert artifacts.logical_reads == [
-                "run/gateway",
                 expected_ready,
                 expected_key,
             ]
@@ -1350,7 +1349,6 @@ def test_compact_stage_boundaries_preserve_raw_pages_without_hot_giant_reads(
     artifacts.reset_counts()
     assert store.get_provisional_overview(research_id) == expected_overview
     assert artifacts.logical_reads == [
-        "run/gateway",
         "run/discovery-ready",
         "run/provisional-overview",
     ]
@@ -1480,9 +1478,9 @@ def test_snapshot_summary_hot_read_does_not_load_the_large_snapshot(tmp_path: Pa
     assert artifacts.list_calls == 0
     assert artifacts.read_calls == 0
 
-    # One direct gateway lookup and one direct summary lookup.  The full
+    # One direct summary lookup; the gateway is already known.  The full
     # snapshot (and its potentially multi-megabyte evidence text) is untouched.
-    assert artifacts.logical_read_calls == 2
+    assert artifacts.logical_read_calls == 1
 
 
 def test_snapshot_readiness_is_written_only_after_overview_shards_and_manifest(
@@ -1591,17 +1589,17 @@ def test_overview_hot_path_loads_only_overlapping_shards_and_matches_memory_stor
     assert "evidence_ids" not in encoded
     assert artifacts.list_calls == 0
     assert artifacts.read_calls == 0
-    # Gateway + snapshot readiness + overview manifest + only two overlapping
+    # Snapshot readiness + overview manifest + only two overlapping
     # 100-group shards.  The other nine shards and giant source text stay cold.
-    assert artifacts.logical_read_calls == 5
+    assert artifacts.logical_read_calls == 4
 
     artifacts.reset_counts()
     assert (
         durable.get_next_core_evidence_id(research_id, "document-record-0000")
         == "document-record-0001"
     )
-    # Gateway + readiness marker + overview manifest; no catalog/text shard.
-    assert artifacts.logical_read_calls == 3
+    # Readiness marker + overview manifest; no catalog/text shard.
+    assert artifacts.logical_read_calls == 2
     assert artifacts.list_calls == 0
     assert artifacts.read_calls == 0
 
@@ -1659,8 +1657,8 @@ def test_result_pages_read_only_bounded_compact_index_shards(tmp_path: Path) -> 
     assert all("text" not in item for item in first["evidence"])
     assert artifacts.list_calls == 0
     assert artifacts.read_calls == 0
-    # Gateway + compact manifest + only the one required 100-entry shard.
-    assert artifacts.logical_read_calls == 3
+    # Compact manifest + only the one required 100-entry shard.
+    assert artifacts.logical_read_calls == 2
 
     artifacts.reset_counts()
     crossing_cursor = store.get_result_page(research_id, page_size=100)["page"]["next_cursor"]
@@ -1672,15 +1670,15 @@ def test_result_pages_read_only_bounded_compact_index_shards(tmp_path: Path) -> 
     )
     assert second is not None
     assert second["page"]["returned_through"] == 200
-    # Gateway + manifest + cursor shard + next shard.  The already-loaded
+    # Manifest + cursor shard + next shard.  The already-loaded
     # cursor shard is reused and the giant full snapshot is never opened.
-    assert artifacts.logical_read_calls == 4
+    assert artifacts.logical_read_calls == 3
 
     artifacts.reset_counts()
     indexed = store.get_evidence_index_entry(research_id, "review:150")
     assert indexed is not None and indexed.inline_text is None
-    # Gateway + compact manifest + one hashed lookup bucket + routed shard.
-    assert artifacts.logical_read_calls == 4
+    # Compact manifest + one hashed lookup bucket + routed shard.
+    assert artifacts.logical_read_calls == 3
     assert artifacts.list_calls == 0
     assert artifacts.read_calls == 0
 
@@ -1688,16 +1686,16 @@ def test_result_pages_read_only_bounded_compact_index_shards(tmp_path: Path) -> 
     overflow = store.get_overflow_evidence_record(research_id, "review:150")
     assert overflow == records[150]
     assert overflow is not None and overflow.text == ("원문-150-" * 20_000)
-    # Gateway + manifest + one hashed lookup bucket + one bounded text shard.
+    # Manifest + one hashed lookup bucket + one bounded text shard.
     # The original parsed PDF and every unrelated evidence unit stay cold.
-    assert artifacts.logical_read_calls == 4
+    assert artifacts.logical_read_calls == 3
     assert artifacts.list_calls == 0
     assert artifacts.read_calls == 0
 
     artifacts.reset_counts()
     assert store.get_next_full_text_evidence_id(research_id, "review:099") == "review:100"
-    # Gateway + manifest + lookup + current shard + next shard.
-    assert artifacts.logical_read_calls == 5
+    # Manifest + lookup + current shard + next shard.
+    assert artifacts.logical_read_calls == 4
 
 
 def test_fixed_and_partition_page_reads_are_bounded_by_target_pages(
@@ -1754,10 +1752,9 @@ def test_fixed_and_partition_page_reads_are_bounded_by_target_pages(
     assert tuple(item.page for item in readiness) == (1, 2, 3)
     assert artifacts.list_calls == 0
     assert artifacts.read_calls == 0
-    assert artifacts.logical_read_calls == 4
+    assert artifacts.logical_read_calls == 3
     assert sorted(artifacts.logical_reads) == sorted(
         [
-            "run/gateway",
             *(
                 f"run/page-ready/discovery/{partition.partition_id}/{number}"
                 for number in range(1, 4)
@@ -1777,8 +1774,8 @@ def test_fixed_and_partition_page_reads_are_bounded_by_target_pages(
     assert tuple(page.page for page in restored) == (1, 2, 3)
     assert artifacts.list_calls == 0
     assert artifacts.read_calls == 0
-    # One gateway read plus exactly the three planned page identities.
-    assert artifacts.logical_read_calls == 4
+    # Exactly the three planned page identities.
+    assert artifacts.logical_read_calls == 3
 
 
 def test_retryable_outcomes_are_append_only_then_terminal_becomes_current(
@@ -1933,10 +1930,8 @@ def test_task_completion_receipts_are_fixed_bound_and_outside_job_history(
     missing = replace(task, work_id="page:missing")
     assert store.task_completions_for((rotated, missing)) == (receipt,)
     assert artifacts.list_calls == 0
-    assert artifacts.logical_reads.count("run/gateway") == 1
     assert sorted(artifacts.logical_reads) == sorted(
         (
-            "run/gateway",
             f"run/task-completion/{rotated.idempotency_key}",
             f"run/task-completion/{missing.idempotency_key}",
         )
@@ -2111,6 +2106,21 @@ def test_research_binding_conflicts_and_ttl_are_enforced_without_deletion(
     assert FilesystemResearchArtifactStore(tmp_path).list(research_id)
 
 
+def test_the_plan_is_read_once_and_still_expires(tmp_path: Path) -> None:
+    state = _fixture()
+    research_id = state.gateway.job.id
+    _store(tmp_path, state).put_gateway(research_id, state.gateway)
+    artifacts = CountingFilesystemStore(tmp_path)
+    reader = ArtifactResearchRunStore(artifacts, now=lambda: state.now[0])
+
+    for _ in range(3):
+        assert reader.get_gateway(research_id) == state.gateway
+    assert artifacts.logical_reads.count("run/gateway") == 1
+
+    state.now[0] = state.gateway.job.expires_at + timedelta(seconds=1)
+    assert reader.get_gateway(research_id) is None
+
+
 def test_artifacts_do_not_contain_a_queue_capability_or_api_key(tmp_path: Path) -> None:
     state = _fixture()
     store = _store(tmp_path, state)
@@ -2144,9 +2154,9 @@ def test_status_snapshots_avoid_page_and_outcome_scans_and_remain_conservative(
     assert running.derived.complete is False
     assert artifacts.list_calls == 0
     assert artifacts.read_calls == 0
-    # Gateway, snapshot-summary miss, then the metadata checkpoint.  No page,
+    # Snapshot-summary miss, then the metadata checkpoint.  No page,
     # bill-discovery, or document-outcome artifact is opened by the poll.
-    assert artifacts.logical_read_calls == 3
+    assert artifacts.logical_read_calls == 2
 
     outcome = DocumentOutcome(
         state.work_item.work_id,
@@ -2167,7 +2177,7 @@ def test_status_snapshots_avoid_page_and_outcome_scans_and_remain_conservative(
     assert terminal.derived.complete is True
     assert artifacts.list_calls == 0
     assert artifacts.read_calls == 0
-    assert artifacts.logical_read_calls == 3
+    assert artifacts.logical_read_calls == 2
 
 
 def test_first_page_preview_is_bound_to_every_page_and_hidden_until_ready(

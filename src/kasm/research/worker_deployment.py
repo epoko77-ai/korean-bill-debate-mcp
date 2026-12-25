@@ -8,6 +8,7 @@ shared-secret ASGI boundary remains the only callable surface.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable
 from typing import Any
@@ -16,6 +17,10 @@ from .runtime import HostedResearchRuntime, create_hosted_research_runtime
 from .task_dispatch import ResearchTaskDispatchASGI, ResearchTaskDispatcher
 
 _RuntimeFactory = Callable[..., HostedResearchRuntime]
+
+# One hosted request keeps 256 log lines. A line per storage request pushed out the
+# one line that says why a task failed.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def create_research_dispatch_app(
