@@ -155,6 +155,12 @@ def test_an_official_title_is_never_replaced(tmp_path: Path) -> None:
         ("위원장", "이의 없으십니까? 가결되었음을 선포합니다.", RemarkKind.VOTE),
         ("차관", "예, 그렇습니다.", RemarkKind.REPLY),
         ("증인", "의대 증원을 하고……", RemarkKind.FRAGMENT),
+        ("장관", "같은 말씀을 드려서 송구한데요. 의대 정원 증원……", RemarkKind.FRAGMENT),
+        (
+            "장관",
+            "의대 증원 때문에 많은 국민들이 불편을 겪으신 것에 대해서 송구합니다.",
+            RemarkKind.SUBSTANTIVE,
+        ),
         # Shorter than most procedural remarks, yet each one is a position or a fact.
         ("차관", "검토의견에 동의합니다.", RemarkKind.SUBSTANTIVE),
         ("과장", "소유자 총수의 3분의 2로 돼 있습니다.", RemarkKind.SUBSTANTIVE),

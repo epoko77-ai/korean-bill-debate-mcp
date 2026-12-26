@@ -384,7 +384,10 @@ def _checked(
         row: dict[str, Any] = {
             "stage": _STAGES.get(stage, stage),
             "meetings_found": len(meetings),
-            "meetings_read": sum(item.get("full_text_loaded") is True for item in meetings),
+            # Minutes read for an earlier question are kept and searched, too.
+            "meetings_read": len(meetings)
+            if stage == "audit"
+            else sum(item.get("full_text_loaded") is True for item in meetings),
             "remarks_found": max(
                 spoken[stage], _integer(_mapping(ledger.get(stage)).get("discovered_count"))
             ),
@@ -537,16 +540,26 @@ def _limits(payload: Mapping[str, Any]) -> list[str]:
         limits.append(
             "안건명에 주제어가 있는 회의를 찾았습니다. 다른 안건에서 나온 발언은 빠질 수 있습니다."
         )
-    limits += _audit_limits(_mapping(refresh.get("audits")))
+    stages = _mapping(_mapping(payload.get("answer_brief")).get("stages"))
+    quoted = len(_mappings(_mapping(stages.get("audit")).get("meetings")))
+    limits += _audit_limits(_mapping(refresh.get("audits")), quoted)
     committees = _mapping(payload.get("committee_scope"))
     if committees and committees.get("complete") is not True:
         limits.append(f"요청한 위원회 중 {committees.get('applied')}만 찾아봤습니다.")
     return limits
 
 
-def _audit_limits(audits: Mapping[str, Any]) -> list[str]:
-    """Say how many audits of the committee were read; an audit has no agenda to search."""
+def _audit_limits(audits: Mapping[str, Any], quoted: int) -> list[str]:
+    """Say how many audits of the committee were read; an audit has no agenda to search.
 
+    *quoted* audits were read for an earlier question when this one read none.
+    """
+
+    if quoted and not _integer(audits.get("found")):
+        return [
+            f"국정감사 회의록은 앞서 받아 둔 {quoted}건에서만 찾았습니다. "
+            "질문에 '국정감사에서'를 넣으면 소관 위원회의 국정감사를 더 읽습니다."
+        ]
     if not audits:
         return [
             "국정감사 회의록은 읽지 않았습니다. "

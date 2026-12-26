@@ -40,7 +40,12 @@ from kasm.app import (
     reviewed_terms,
     subject_words,
 )
-from kasm.audits import audits_to_read, committees_of_bills, split_audit_question
+from kasm.audits import (
+    audits_to_read,
+    committees_of_bills,
+    committees_of_subject,
+    split_audit_question,
+)
 from kasm.core.concurrency import run_all, started
 from kasm.core.models import BillDocument
 from kasm.core.quality import issue_quality
@@ -655,7 +660,11 @@ class LiveAssemblyServices:
 
         started_at = time.perf_counter()
         inferred = committee or infer_issue_committee(query)
-        committees = (inferred,) if inferred else committees_of_bills(result.get("bills") or ())
+        committees = (
+            (inferred,)
+            if inferred
+            else committees_of_bills(result.get("bills") or ()) or committees_of_subject(query)
+        )
         queue = self._audits(
             committees, assembly_term=assembly_term, date_from=date_from, date_to=date_to
         )
@@ -1053,7 +1062,11 @@ class LiveAssemblyServices:
             value for bill in bills if (value := _value(bill, "COMMITTEE", "COMMITTEE_NM"))
         )
         if (audit_years := filters.get("audit_years")) is not None:
-            audited = committee or next((name for name, _n in bill_committees.most_common(1)), None)
+            audited = (
+                committee
+                or next((name for name, _n in bill_committees.most_common(1)), None)
+                or next(iter(committees_of_subject(query)), None)
+            )
             if audited is not None:
                 self._refresh_audits(
                     audited,
