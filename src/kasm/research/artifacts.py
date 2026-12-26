@@ -427,6 +427,26 @@ class BlobObjectClient(Protocol):
     def list(self, *, prefix: str) -> Iterable[str]: ...
 
 
+class BlobShelf:
+    """Keep small public texts under a fixed name, unlike the write-once research artifacts."""
+
+    def __init__(self, prefix: str, *, client: BlobObjectClient | None = None) -> None:
+        self._store = VercelBlobResearchArtifactStore(prefix=prefix, client=client)
+
+    def load(self, name: str) -> bytes | None:
+        return self._store._client().get(self._store._blob_path(name))
+
+    def save(self, name: str, content: bytes) -> None:
+        self._store._client().put(
+            self._store._blob_path(name),
+            content,
+            access="private",
+            add_random_suffix=False,
+            allow_overwrite=True,
+            content_type="application/gzip",
+        )
+
+
 class VercelBlobResearchArtifactStore(BaseResearchArtifactStore):
     """Immutable private Vercel Blob adapter with a lazily imported SDK."""
 
@@ -997,6 +1017,7 @@ __all__ = [
     "ArtifactStore",
     "BaseResearchArtifactStore",
     "BlobObjectClient",
+    "BlobShelf",
     "FilesystemArtifactStore",
     "FilesystemResearchArtifactStore",
     "ResearchArtifactStore",

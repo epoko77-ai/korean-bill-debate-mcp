@@ -14,7 +14,7 @@ import re
 import unicodedata
 import urllib.parse
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
@@ -38,7 +38,9 @@ from .evidence_graph import (
     EvidenceNodeType,
     SpeechEvidence,
 )
+from .resolver import SUMMARY_NOT_READ, SUMMARY_ON_ANOTHER_SUBJECT, selected_for_bills
 from .results import EvidenceCitation, EvidenceRecord, ResearchSnapshot
+from .subject import is_agenda_of
 from .transcript_evidence import TranscriptEvidence
 
 if TYPE_CHECKING:
@@ -171,7 +173,9 @@ def _prepare(context: FinalizationContext) -> _Prepared:
     local_gaps: list[tuple[tuple[EvidenceType, ...], str]] = []
     bills, bill_rows, status_rows = _bills(context, local_gaps)
     meetings, meeting_rows = _meetings(context)
-    agendas = _agendas(meetings, meeting_rows, bills, local_gaps)
+    agendas = _agendas(
+        meetings, meeting_rows, bills, local_gaps, for_bills=_meetings_for_bills(context)
+    )
     documents, document_items = _documents(context, meetings, agendas, local_gaps)
     speeches, relations, transcripts = _speeches(
         context,
@@ -302,7 +306,12 @@ def _agendas(
     meeting_rows: Sequence[tuple[str, Mapping[str, Any]]],
     bills: Sequence[Bill],
     gaps: list[tuple[tuple[EvidenceType, ...], str]],
+    *,
+    for_bills: Collection[str] = (),
 ) -> tuple[Agenda, ...]:
+    """List the agenda items; of the meetings *for_bills*, only the items on those bills."""
+
+    titles = {bill.bill_no: bill.name for bill in bills}
     meeting_by_id = {item.id: item for item in meetings}
     bill_titles: dict[str, list[str]] = defaultdict(list)
     for bill in bills:
@@ -312,6 +321,8 @@ def _agendas(
     for meeting_id, row in meeting_rows:
         meeting = meeting_by_id[meeting_id]
         for agenda in agendas_from_row(row, meeting):
+            if meeting.source_url in for_bills and not is_agenda_of(agenda.title, titles):
+                continue
             result.append(agenda)
             if agenda.bill_no is None:
                 matches = tuple(sorted(set(bill_titles[_normalized_title(agenda.title)])))
@@ -635,7 +646,7 @@ def _evidence_records(
             )
         )
 
-    audit_pages = _audit_pages_on_subject(prepared)
+    pages_on_subject = _pages_on_subject(prepared, _meetings_for_bills(context))
     for work_id, item, document in prepared.document_items:
         document_evidence = document_evidence_by_url_hash.get(
             (document.official_url, document.source_hash)
@@ -665,9 +676,9 @@ def _evidence_records(
             evidence_type = EvidenceType.SPEECH_CONTEXT
         else:
             continue
-        audit_id = next((item for item in related_meeting_ids if item in audit_pages), None)
+        narrowed = next((item for item in related_meeting_ids if item in pages_on_subject), None)
         for segment_number, segment in enumerate(document.segments, start=1):
-            if audit_id is not None and segment.locator not in audit_pages[audit_id]:
+            if narrowed is not None and segment.locator not in pages_on_subject[narrowed]:
                 continue
             text = segment.text if segment.text.strip() else _canonical_json({"text": ""})
             citation_url = _document_citation_url(
@@ -1092,15 +1103,22 @@ def _full_text_candidate_universe_gaps(
 
     requested = set(context.job.contract.evidence_types)
     gaps: list[tuple[tuple[EvidenceType, ...], str]] = []
-    rejected_bills = resolution.bills.rejected_count
+    by_summary = dict(resolution.bills.rejection_reason_counts)
+    other_subject = by_summary.get(SUMMARY_ON_ANOTHER_SUBJECT, 0)
     bill_axes = tuple(item for item in _BILL_TOPIC_RECALL_AXES if item in requested)
-    if rejected_bills and bill_axes:
-        gaps.append(
-            (
-                bill_axes,
-                f"bill_full_text_candidate_universe_not_scanned:{rejected_bills}",
+    if bill_axes:
+        gaps += [
+            (bill_axes, f"{kind}:{count}")
+            for kind, count in (
+                (
+                    "bill_full_text_candidate_universe_not_scanned",
+                    resolution.bills.rejected_count - other_subject,
+                ),
+                ("bill_summary_on_another_subject", other_subject),
+                ("bill_summary_not_read", by_summary.get(SUMMARY_NOT_READ, 0)),
             )
-        )
+            if count
+        ]
 
     rejected_meetings = tuple(item for item in resolution.meetings.decisions if not item.accepted)
     if rejected_meetings:
@@ -1263,16 +1281,27 @@ def _normalized_title(value: str) -> str:
     return _AGENDA_PREFIX.sub("", normalized).strip()
 
 
-def _audit_pages_on_subject(prepared: _Prepared) -> dict[str, set[str]]:
-    """Return, for each audit, the pages with a remark on the subject.
+def _meetings_for_bills(context: FinalizationContext) -> frozenset[str]:
+    """Return the minutes of the meetings that were selected for a bill on their agenda."""
 
-    Audits are selected by committee, so all of their other pages are on something else.
+    return frozenset(
+        OpenAssemblyPipeline.minutes_url(dict(decision.candidate))
+        for decision in context.metadata.discovery.resolution.meetings.accepted
+        if selected_for_bills(decision)
+    )
+
+
+def _pages_on_subject(prepared: _Prepared, for_bills: Collection[str]) -> dict[str, set[str]]:
+    """Return the pages with a remark on the subject, for each meeting that has others.
+
+    An audit is selected by its committee and a meeting may be selected for one bill among
+    many, so all of their other pages are on something else.
     """
 
     pages: dict[str, set[str]] = {
         meeting.id: set()
         for meeting in prepared.meetings
-        if meeting.meeting_type == MeetingSource.AUDIT
+        if meeting.meeting_type == MeetingSource.AUDIT or meeting.source_url in for_bills
     }
     for evidence in prepared.speeches:
         if evidence.speech.meeting_id in pages:

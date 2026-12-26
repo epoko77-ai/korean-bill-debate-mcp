@@ -40,6 +40,13 @@ _MEANINGS: Mapping[str, str] = {
     "bill_full_text_candidate_universe_not_scanned": (
         "제목이 주제와 맞지 않아 고르지 않은 의안입니다. 본문은 열어 보지 않았습니다."
     ),
+    "bill_summary_on_another_subject": (
+        "제목에 주제어가 없어 제안이유를 읽어 본 의안입니다. 다른 주제라서 고르지 않았고 본문은 "
+        "열어 보지 않았습니다."
+    ),
+    "bill_summary_not_read": (
+        "제안이유를 시간 안에 읽지 못한 의안입니다. 주제와 맞는 법안이 남아 있을 수 있습니다."
+    ),
     "meeting_full_text_candidate_universe_not_scanned": (
         "안건명이 주제와 맞지 않아 고르지 않은 회의입니다. 회의록은 열어 보지 않았습니다."
     ),
@@ -120,6 +127,8 @@ _COUNTED_KINDS = frozenset(
         "bill_metadata_missing_committee",
         "meeting_metadata_missing_committee",
         "bill_full_text_candidate_universe_not_scanned",
+        "bill_summary_on_another_subject",
+        "bill_summary_not_read",
         "meeting_full_text_candidate_universe_not_scanned",
         "full_text_corpus:corpus_candidate_work_missing",
     }
@@ -202,6 +211,12 @@ def _levels(axes: Mapping[str, Any], kinds: Mapping[str, _GapKind]) -> dict[str,
             ("meetings", "meeting_full_text_candidate_universe_not_scanned"),
         )
     }
+    by_summary = {
+        name: kinds[name].records(name) if name in kinds else 0
+        for name in ("bill_summary_on_another_subject", "bill_summary_not_read")
+    }
+    checked, not_read = by_summary.values()
+    unopened["bills"] += checked
     return {
         "official_lists": {
             "complete": not pending and not lists,
@@ -224,6 +239,20 @@ def _levels(axes: Mapping[str, Any], kinds: Mapping[str, _GapKind]) -> dict[str,
             "meaning_ko": "제목이나 안건명에 주제어가 없는 자료의 본문까지 열어 보았는지",
             "not_opened": unopened,
         },
+        **(
+            {
+                "bill_summaries": {
+                    "complete": not not_read,
+                    "meaning_ko": (
+                        "제목에 주제어가 없는 소관 위원회 의안의 제안이유를 모두 읽었는지"
+                    ),
+                    "read_on_another_subject": checked,
+                    "not_read": not_read,
+                }
+            }
+            if checked or not_read
+            else {}
+        ),
     }
 
 

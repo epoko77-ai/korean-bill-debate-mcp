@@ -25,6 +25,7 @@ from kasm.adapters.korea.client import ApiPage, ApiResult, AssemblyOpenApiClient
 from kasm.adapters.korea.ingestion import meeting_from_open_assembly_row
 from kasm.adapters.korea.pipeline import OpenAssemblyPipeline
 from kasm.adapters.korea.sources import MeetingSource, classify_meeting
+from kasm.adapters.korea.summaries import BillSummaries
 
 from .collector import (
     CollectionCoverage,
@@ -57,7 +58,10 @@ from .resolver import (
     CandidateDecision,
     MetadataCandidateResolver,
     MetadataResolution,
+    accept_bills_by_summary,
     accept_exact_corpus_candidates,
+    bills_to_check_by_summary,
+    selected_for_bills,
 )
 from .results import (
     EvidenceIndexEntry,
@@ -65,7 +69,7 @@ from .results import (
     ResearchSnapshot,
     ResearchSnapshotSummary,
 )
-from .subject import keep_subject, subject_concepts
+from .subject import bills_on_subject, keep_subject, subject_concepts
 from .transcript_evidence import TranscriptEvidence, extract_transcript_evidence
 
 if TYPE_CHECKING:
@@ -104,6 +108,9 @@ _METADATA_FANOUT_DISPATCH = "metadata_fanout_dispatch"
 _FANOUT_WORK_KIND = "fanout_work_kind"
 
 ROUTING_SHARD_SIZE: Final = 4
+# A committee has up to three thousand bills a term, read at about fifty a second. The step
+# shares one 300 second function with the assembly of the official lists.
+_SUMMARY_SECONDS: Final = 120.0
 
 _MEETING_EVIDENCE = (
     EvidenceType.AGENDAS,
@@ -1823,6 +1830,7 @@ class ResearchEngine:
         bulk_parallel_fanout: bool = False,
         partition_read_concurrency: int = 1,
         corpus_recall_provider: CorpusRecallProvider | None = None,
+        bill_summaries: BillSummaries | None = None,
     ) -> None:
         if not index_revision.strip():
             raise ValueError("index_revision is required")
@@ -1836,6 +1844,7 @@ class ResearchEngine:
             raise ValueError("research fan-out delay is outside task retention")
         if not 1 <= partition_read_concurrency <= 16:
             raise ValueError("partition read concurrency must be between 1 and 16")
+        self.bill_summaries = bill_summaries
         self.corpus_recall_provider = corpus_recall_provider
         self.corpus_revision_id = (
             corpus_recall_provider.revision_id if corpus_recall_provider else None
@@ -3016,7 +3025,11 @@ class ResearchEngine:
                 committees=gateway.research_plan.contract.committees,
             )
             entity_plan = _entity_resolution_plan(gateway.research_plan)
-            resolution = self.resolver.resolve(entity_plan, filtered)
+            resolution = self._recall_from_summaries(
+                gateway,
+                self.resolver.resolve(entity_plan, filtered),
+                credential_capability,
+            )
             corpus_recall = self._recall_from_corpus(
                 gateway.research_plan,
                 resolution.criteria,
@@ -3158,6 +3171,49 @@ class ResearchEngine:
             )
         elif deferred_count == 0:
             self._complete_metadata(research_id, prerequisites_verified=True)
+
+    def _recall_from_summaries(
+        self,
+        gateway: GatewayPlanState,
+        resolution: MetadataResolution,
+        credential_capability: str | None,
+    ) -> MetadataResolution:
+        """Accept the bills on the subject whose title does not say so."""
+
+        contract = gateway.research_plan.contract
+        if (
+            self.bill_summaries is None
+            or credential_capability is None
+            or contract.completeness != "comprehensive"
+        ):
+            return resolution
+        to_check = bills_to_check_by_summary(resolution, contract.query)
+        if not to_check:
+            return resolution
+        credential = self.credentials.reveal(
+            credential_capability,
+            research_id=gateway.job.id,
+            query_fingerprint=gateway.job.query_fingerprint,
+        )
+        client = self.page_client_factory(credential.assembly_api_key)
+        texts: dict[str, str] = {}
+        unread: list[str] = []
+        for committee, bill_numbers in to_check.items():
+            reading = self.bill_summaries.read(
+                client,
+                assembly_term=contract.assembly_term,
+                committee=committee,
+                bill_numbers=bill_numbers,
+                seconds=_SUMMARY_SECONDS / len(to_check),
+            )
+            texts.update(reading.texts)
+            unread += reading.unread
+        return accept_bills_by_summary(
+            resolution,
+            bills_on_subject(texts, contract.query),
+            read=texts.keys(),
+            unread=frozenset(unread),
+        )
 
     def _recall_from_corpus(
         self,
@@ -4823,6 +4879,7 @@ def _page_aware_transcripts(
         OpenAssemblyPipeline.minutes_url(dict(decision.candidate)): decision
         for decision in metadata.discovery.resolution.meetings.accepted
     }
+    bills = metadata.discovery.resolution.titles_by_bill_number()
     transcripts: list[TranscriptEvidence] = []
     gaps: list[CoverageGap] = []
     speech_types = (
@@ -4858,6 +4915,8 @@ def _page_aware_transcripts(
             whole = bool(transcript.speeches)
             if meeting.meeting_type == MeetingSource.AUDIT:
                 transcript = keep_subject(transcript, concepts)
+            elif selected_for_bills(decision):
+                transcript = keep_subject(transcript, concepts, bills)
         except Exception as exc:
             gaps.append(
                 CoverageGap(

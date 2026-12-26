@@ -8,8 +8,9 @@ result layer after the complete candidate set has been resolved.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -24,6 +25,7 @@ from .relevance import (
     DEFAULT_MINIMUM_SCORE,
     RelevanceCriteria,
     RelevanceResult,
+    candidate_bill_numbers,
     evaluate_candidate,
     rank_relevance_results,
     title_key,
@@ -32,6 +34,16 @@ from .relevance import (
 # Audits are long. Only the committees that handle a real share of the bills are read.
 _MAX_AUDITED_COMMITTEES = 2
 _MIN_AUDITED_SHARE = 0.2
+
+
+# The title said nothing of the subject; these say what the bill's summary added to that.
+SUMMARY_ON_ANOTHER_SUBJECT = "summary_on_another_subject"
+SUMMARY_NOT_READ = "summary_not_read"
+# Why a meeting was accepted for such a bill. Its other agenda items are on other subjects.
+_AGENDA_OF_BILL = "agenda_of_bill_by_summary:"
+
+
+_MERGED = re.compile(r"(?:\d{1,3}\.\s*)?(?P<title>[^()]+?)\s*\(대안\)")
 
 
 class ExactBillNotFoundError(ValueError):
@@ -174,6 +186,17 @@ class MetadataResolution:
         }
 
 
+    def titles_by_bill_number(self) -> dict[str, str]:
+        """Return the title of every accepted bill."""
+
+        return {
+            _decision_bill_number(decision): str(
+                decision.candidate.get("BILL_NAME") or decision.candidate.get("bill_name") or ""
+            )
+            for decision in self.bills.accepted
+        }
+
+
 class MetadataCandidateResolver:
     """Apply one plan to all metadata candidates without arbitrary truncation."""
 
@@ -282,6 +305,166 @@ def accept_exact_corpus_candidates(
         bills=bills,
         meetings=meetings,
     )
+
+
+def bills_to_check_by_summary(
+    resolution: MetadataResolution, query: str
+) -> dict[str, tuple[str, ...]]:
+    """Return the bills whose title does not name the subject, by committee, newest first.
+
+    "의료법 일부개정법률안" can be about anything, so its summary has to decide. Only the
+    committees in charge of the subject are looked at. A question about one statute or one
+    proposer needs none of this: there the title or the name is the answer.
+    """
+
+    criteria = resolution.criteria
+    if not criteria.issue_terms or criteria.bill_numbers or _has_proposer_scope(criteria):
+        return {}
+    committees = (
+        criteria.committees
+        or _committees_in_charge(resolution.bills)
+        or committees_of_subject(query)
+    )
+    names = {name for committee in committees for name in committee_names(committee)}
+    by_committee: dict[str, list[str]] = {}
+    for decision in resolution.bills.decisions:
+        committee = str(decision.candidate.get("COMMITTEE") or "")
+        if committee in names and not decision.accepted and not _out_of_scope(decision):
+            by_committee.setdefault(committee, []).append(_decision_bill_number(decision))
+    return {name: tuple(sorted(found, reverse=True)) for name, found in by_committee.items()}
+
+
+def accept_bills_by_summary(
+    resolution: MetadataResolution,
+    found: Mapping[str, int],
+    *,
+    read: Collection[str],
+    unread: Collection[str] = (),
+) -> MetadataResolution:
+    """Accept the bills *found* by their summary and the meetings that had them on the agenda."""
+
+    decisions: dict[str, CandidateDecision] = {}
+    for decision in resolution.bills.decisions:
+        number = _decision_bill_number(decision)
+        if number in found and not decision.accepted:
+            decision = replace(
+                decision,
+                accepted=True,
+                match_reasons=(f"summary_mentions:{found[number]}",),
+                rejection_reasons=(),
+            )
+        elif number in read or number in unread:
+            reason = SUMMARY_ON_ANOTHER_SUBJECT if number in read else SUMMARY_NOT_READ
+            decision = replace(decision, rejection_reasons=(*decision.rejection_reasons, reason))
+        decisions[decision.candidate_id] = decision
+    before = {item.candidate_id for item in resolution.bills.accepted}
+    most_mentions_first = sorted(
+        (item for item in decisions.values() if item.accepted and item.candidate_id not in before),
+        key=lambda item: (-found[_decision_bill_number(item)], item.candidate_id),
+    )
+    bills = CandidateSetResolution(
+        kind=resolution.bills.kind,
+        decisions=tuple(decisions.values()),
+        accepted=(*resolution.bills.accepted, *most_mentions_first),
+    )
+    meetings = _with_agendas(resolution.meetings, [item.candidate for item in most_mentions_first])
+    return replace(resolution, bills=bills, meetings=meetings)
+
+
+def selected_for_bills(decision: CandidateDecision) -> bool:
+    """Return whether a meeting was accepted only because of the bills on its agenda."""
+
+    return any(reason.startswith(_AGENDA_OF_BILL) for reason in decision.match_reasons)
+
+
+def agenda_matcher(
+    bills: Iterable[Mapping[str, Any]],
+) -> Callable[[Mapping[str, Any]], tuple[str, ...]]:
+    """Return a test for meetings that had one of *bills* on the agenda, alone or merged.
+
+    The test names the bills it found, by number or by the title of the merged version.
+
+    A committee merges the bills on one law into its own version (대안), which then goes to
+    the plenary under a new number. It is the item with that law's title and "대안" between
+    the day the committee disposed of the bill and the day the plenary did.
+    """
+
+    bills = tuple(bills)
+    numbers = {str(bill.get("BILL_NO") or "") for bill in bills}
+    merged = {
+        (title_key(str(bill["BILL_NAME"])), str(bill["CMT_PROC_DT"]), str(bill["PROC_DT"]))
+        for bill in bills
+        if "대안" in str(bill.get("PROC_RESULT") or "")
+        and bill.get("BILL_NAME")
+        and bill.get("CMT_PROC_DT")
+        and bill.get("PROC_DT")
+    }
+
+    def on_agenda(candidate: Mapping[str, Any]) -> tuple[str, ...]:
+        listed_numbers = candidate_bill_numbers(candidate).intersection(numbers)
+        held_on = str(candidate.get("CONF_DATE") or candidate.get("CONF_DT") or "")[:10]
+        versions = {
+            title
+            for title, first_day, last_day in merged
+            if first_day <= held_on <= last_day and title in _merged_titles(candidate)
+        }
+        return tuple(sorted({*listed_numbers, *versions}))
+
+    return on_agenda
+
+
+def _with_agendas(
+    meetings: CandidateSetResolution, bills: Sequence[Mapping[str, Any]]
+) -> CandidateSetResolution:
+    """Accept the meetings that had one of *bills* on the agenda."""
+
+    on_agenda = agenda_matcher(bills)
+    listed = {
+        decision.candidate_id: replace(
+            decision,
+            accepted=True,
+            match_reasons=tuple(f"{_AGENDA_OF_BILL}{item}" for item in found),
+            rejection_reasons=(),
+        )
+        for decision in meetings.decisions
+        if not decision.accepted
+        and not _out_of_scope(decision)
+        and (found := on_agenda(decision.candidate))
+    }
+    if not listed:
+        return meetings
+    # The meeting that had most of them on its agenda says most about the subject.
+    ranked = sorted(
+        listed.values(), key=lambda item: (-len(item.match_reasons), item.candidate_id)
+    )
+    return CandidateSetResolution(
+        kind=meetings.kind,
+        decisions=tuple(listed.get(item.candidate_id, item) for item in meetings.decisions),
+        accepted=(*meetings.accepted, *ranked),
+    )
+
+
+def _merged_titles(candidate: Mapping[str, Any]) -> set[str]:
+    """Return the titles of the laws whose merged version (대안) is on this agenda."""
+
+    lines = str(candidate.get("agenda_text") or candidate.get("SUB_NAME") or "").splitlines()
+    return {title_key(merged_title(line)) for line in lines if merged_title(line)}
+
+
+def merged_title(agenda: str) -> str:
+    """Return the title of a merged version, or an empty string for any other item.
+
+    "56. 의료법 일부개정법률안(대안)(보건복지위원장 제출)" is the merged 의료법 일부개정법률안.
+    """
+
+    found = _MERGED.match(agenda.strip())
+    return found["title"] if found else ""
+
+
+def _out_of_scope(decision: CandidateDecision) -> bool:
+    """Return whether the date or the committee the user asked for ruled a candidate out."""
+
+    return any("mismatch" in reason or "date" in reason for reason in decision.rejection_reasons)
 
 
 def _accept_exact_ids(
@@ -399,9 +582,7 @@ def _with_audits(
         if not decision.accepted
         and classify_meeting(decision.candidate) is MeetingSource.AUDIT
         and decision.candidate.get("CMIT_NM") in names
-        and not any(
-            "mismatch" in reason or "date" in reason for reason in decision.rejection_reasons
-        )
+        and not _out_of_scope(decision)
     }
     if not audits:
         return meetings
@@ -519,11 +700,18 @@ def _decision(
 
 
 __all__ = [
+    "SUMMARY_NOT_READ",
+    "SUMMARY_ON_ANOTHER_SUBJECT",
     "CandidateDecision",
     "CandidateSetResolution",
     "ExactBillNotFoundError",
     "MetadataCandidateResolver",
     "MetadataResolution",
+    "accept_bills_by_summary",
     "accept_exact_corpus_candidates",
+    "agenda_matcher",
+    "bills_to_check_by_summary",
+    "merged_title",
     "resolve_metadata_candidates",
+    "selected_for_bills",
 ]

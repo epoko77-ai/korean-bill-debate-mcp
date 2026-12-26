@@ -553,7 +553,7 @@ def evaluate_candidate(
     candidate_id = _candidate_id(candidate)
     prepared = _prepare_criteria(criteria)
     requested_numbers = prepared.bill_numbers
-    bill_numbers = _candidate_bill_numbers(candidate) if requested_numbers else set()
+    bill_numbers = candidate_bill_numbers(candidate) if requested_numbers else set()
     if requested_numbers and requested_numbers.isdisjoint(bill_numbers):
         return _rejected(candidate, candidate_id, "bill_no_mismatch")
 
@@ -740,7 +740,7 @@ def rank_relevance_results(
 def _result_sort_key(result: RelevanceResult) -> tuple[object, ...]:
     candidate_dates = _candidate_dates(result.candidate)
     newest = max(candidate_dates).toordinal() if candidate_dates else 0
-    numbers = sorted(_candidate_bill_numbers(result.candidate))
+    numbers = sorted(candidate_bill_numbers(result.candidate))
     number = numbers[0] if numbers else ""
     title = _field_text(result.candidate, _TITLE_FIELDS)
     return (-result.score, -newest, number, result.candidate_id, title)
@@ -921,7 +921,9 @@ def _proposer_reason(
     return reason
 
 
-def _candidate_bill_numbers(candidate: Mapping[str, object]) -> set[str]:
+def candidate_bill_numbers(candidate: Mapping[str, object]) -> set[str]:
+    """Return the bill numbers in an official bill row or meeting agenda."""
+
     values = {
         match
         for key in ("bill_no", "BILL_NO", "bill_number", "BILL_NUM")
@@ -1153,7 +1155,7 @@ def _candidate_id(candidate: Mapping[str, object]) -> str:
         value = _string(candidate.get(field)).strip()
         if value:
             return value
-    numbers = sorted(_candidate_bill_numbers(candidate))
+    numbers = sorted(candidate_bill_numbers(candidate))
     if numbers:
         return f"bill:{numbers[0]}"
     title = _normalize_term(_field_text(candidate, _TITLE_FIELDS))
@@ -1183,6 +1185,7 @@ __all__ = [
     "DEFAULT_MINIMUM_SCORE",
     "RelevanceCriteria",
     "RelevanceResult",
+    "candidate_bill_numbers",
     "evaluate_candidate",
     "infer_bill_date_basis",
     "is_generic_term",

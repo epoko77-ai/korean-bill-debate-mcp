@@ -32,6 +32,7 @@ from kasm.adapters.korea.sources import (
     MeetingSource,
     classify_meeting,
 )
+from kasm.adapters.korea.summaries import BillSummaries, FileSummaryShelf
 from kasm.app import (
     LocalServices,
     infer_bill_title_query,
@@ -60,6 +61,8 @@ from kasm.research.assembly_terms import (
 )
 from kasm.research.relevance import is_generic_term, is_policy_action
 from kasm.research.request_scope import requested_stages
+from kasm.research.resolver import agenda_matcher
+from kasm.research.subject import bills_on_subject, purpose_of, subject_concepts
 from kasm.search.law_names import everyday_law_names, law_name_steps
 from kasm.search.lexical import WORDS, query_terms
 from kasm.search.measure_aliases import MeasureAliasHint, resolve_measure_alias
@@ -156,6 +159,8 @@ _AUDIT_LIMIT = 9
 _AUDIT_SECONDS = 9.0
 _ASKED_AUDIT_LIMIT = 12
 _ASKED_AUDIT_SECONDS = 15.0
+# Only the first questions on a committee read its bill summaries; later ones find them kept.
+_SUMMARY_SECONDS = 6.0
 _SPEECH_ID = re.compile(
     r"(?P<meeting>kna:(?P<term>\d+):(?P<kind>[a-z]+):(?P<date>\d{4}-\d{2}-\d{2}):.+):speech-\d+"
 )
@@ -177,6 +182,30 @@ class _MinutesReading:
     failures: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class _SummarySearch:
+    """The bills found by their summary (제안이유), and how much of a committee was read."""
+
+    committees: tuple[str, ...]
+    considered: int
+    unread: int
+    # Official rows of the bills on the subject, most mentions first, and what each one does.
+    rows: tuple[dict[str, Any], ...] = ()
+    purposes: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def bill_numbers(self) -> tuple[str, ...]:
+        return tuple(self.purposes)
+
+    def account(self) -> dict[str, Any]:
+        return {
+            "committees": list(self.committees),
+            "considered": self.considered,
+            "unread": self.unread,
+            "found": list(self.bill_numbers),
+        }
+
+
 class LiveAssemblyServices:
     """Refresh official candidates for each request, then search the local evidence cache."""
 
@@ -191,12 +220,15 @@ class LiveAssemblyServices:
         assembly_term: int = 22,
         max_minutes_per_request: int = 20,
         targeted_deadline_seconds: float = _TARGETED_DEADLINE_SECONDS,
+        bill_summaries: BillSummaries | None = None,
         now: Callable[[], datetime] | None = None,
         monotonic: Callable[[], float] | None = None,
     ) -> None:
         self.database = database
         self.client = client
         self.pipeline = OpenAssemblyPipeline(database, fetcher)
+        self.bill_summaries = bill_summaries
+        self._summary_search: _SummarySearch | None = None
         self.document_client = document_client
         self.document_fetcher = document_fetcher
         self.bill_documents = BillDocumentRepository(database)
@@ -546,6 +578,12 @@ class LiveAssemblyServices:
         # A broad issue overview must not serially discover and download every
         # selected bill's review PDFs. The bill metadata and official URL remain
         # available here; get_bill_status performs lossless targeted hydration.
+        found_by_summary = self._summary_search
+        if found_by_summary is not None and found_by_summary.rows:
+            result["bills"] = [
+                {**bill, "purpose": found_by_summary.purposes[str(bill["bill_no"])]}
+                for bill in self.local.bills_by_number(found_by_summary.bill_numbers[:limit])
+            ]
         result["bills"] = _bounded_bill_payloads(
             [bill for bill in result.get("bills", []) if isinstance(bill, dict)]
         )
@@ -555,6 +593,8 @@ class LiveAssemblyServices:
         result["data_mode"] = "live_open_assembly_with_local_cache"
         result["live_checked_at"] = self._now().isoformat()
         result["cache_database"] = str(self.database.path)
+        if found_by_summary is not None:
+            self.last_refresh["bill_summaries"] = found_by_summary.account()
         result["live_refresh"] = self.last_refresh
         pagination = _research_pagination(self.last_refresh)
         result["research_pagination"] = pagination
@@ -1057,6 +1097,18 @@ class LiveAssemblyServices:
             date_from=date_from,
             date_to=date_to,
         )
+        self._summary_search = None
+        if measure_hint is None and filters.get("audit_years") is None:
+            self._summary_search = self._search_summaries(
+                query,
+                titled=bills,
+                assembly_term=term,
+                committee=committee,
+                date_from=date_from,
+                date_to=date_to,
+            )
+            if self._summary_search is not None and self._summary_search.rows:
+                bills = list(self._summary_search.rows)
         bill_search_seconds = round(time.perf_counter() - started_at, 1)
         bill_committees = Counter(
             value for bill in bills if (value := _value(bill, "COMMITTEE", "COMMITTEE_NM"))
@@ -1273,6 +1325,137 @@ class LiveAssemblyServices:
                     }
                 )
         return rows
+
+    def _search_summaries(
+        self,
+        query: str,
+        *,
+        titled: Iterable[dict[str, Any]],
+        assembly_term: int,
+        committee: str | None,
+        date_from: str | None,
+        date_to: str | None,
+    ) -> _SummarySearch | None:
+        """Find the bills on a subject that no bill title names, or None if that is not needed.
+
+        비대면진료 is regulated by bills that are all called "의료법 일부개정법률안".
+        """
+
+        concepts = subject_concepts(query)
+        if (
+            self.bill_summaries is None
+            or not concepts
+            or self.last_law_names
+            or extract_bill_numbers(query)
+            or any(
+                name in _letters(str(row.get("BILL_NAME") or ""))
+                for row in titled
+                for name in concepts[0]
+            )
+        ):
+            return None
+        committees = (committee,) if committee else committees_of_subject(query)
+        names = tuple(dict.fromkeys(name for item in committees for name in committee_names(item)))
+        if not names:
+            return _SummarySearch((), considered=0, unread=0)
+        texts: dict[str, str] = {}
+        rows: dict[str, dict[str, Any]] = {}
+        hashes: list[str] = []
+        unread = 0
+        try:
+            listed = run_all(
+                [
+                    partial(
+                        self._fetch_complete,
+                        BILL_DATASET,
+                        page_size=1000,
+                        parameters={"AGE": assembly_term, "COMMITTEE": name},
+                    )
+                    for name in names
+                ]
+            )
+        except (OSError, RuntimeError, ValueError):
+            return _SummarySearch(names, considered=0, unread=0)
+        for name, (found, source_hashes) in zip(names, listed, strict=True):
+            found = _filter_bills_by_proposal_scope(found, _proposal_date_scope(query))
+            found = _filter_bills_by_temporal_scope(found, date_from=date_from, date_to=date_to)
+            by_number = {str(row["BILL_NO"]): row for row in found if row.get("BILL_NO")}
+            if not by_number:
+                continue
+            reading = self.bill_summaries.read(
+                self.client,
+                assembly_term=assembly_term,
+                committee=name,
+                # A bill the committee has decided on was debated there; many others were not.
+                bill_numbers=sorted(
+                    by_number,
+                    key=lambda number: (bool(by_number[number].get("CMT_PROC_DT")), number),
+                    reverse=True,
+                ),
+                seconds=_SUMMARY_SECONDS / len(names),
+            )
+            rows |= by_number
+            texts |= reading.texts
+            hashes += source_hashes
+            unread += len(reading.unread)
+        mentions = bills_on_subject(texts, query)
+        chosen = sorted(mentions, key=lambda number: (mentions[number], number), reverse=True)
+        if chosen:
+            ingest_bill_rows(
+                self.database,
+                [rows[number] for number in chosen],
+                source_hash=hashlib.sha256("".join(hashes).encode()).hexdigest(),
+            )
+            self._latest_bill_inventory = [
+                _bill_inventory_entry(rows[number]) for number in chosen
+            ]
+        return _SummarySearch(
+            names,
+            considered=len(rows),
+            unread=unread,
+            rows=tuple(rows[number] for number in chosen),
+            purposes={number: purpose_of(texts[number], query) for number in chosen},
+        )
+
+    def _fetch_summary_bill_meetings(
+        self,
+        search: _SummarySearch,
+        *,
+        scope: dict[str, Any],
+        months: list[str],
+        assembly_term: int,
+        deadline_at: float | None,
+    ) -> tuple[list[dict[str, Any]], int, list[str]]:
+        """Return the meetings that had the bills found by summary on their agenda.
+
+        The agenda is searched by the title of the law, which costs one request a year where
+        the numbers of a dozen bills would cost one each.
+        """
+
+        if not scope.get("explicit"):
+            term_start = official_assembly_term(assembly_term).date_from.strftime("%Y-%m")
+            months = sorted(_month_span(term_start, _month_end_date(months[-1])))
+        titles = {_BILL_KIND.sub("", str(row.get("BILL_NAME") or "")) for row in search.rows}
+        rows, api_calls = self._fetch_agenda_meetings(
+            sorted(title for title in titles if title)[:_AGENDA_TERM_LIMIT],
+            months=months,
+            assembly_term=assembly_term,
+            committee=None,
+            deadline_at=deadline_at,
+        )
+        on_agenda = agenda_matcher(search.rows)
+        wanted = {
+            _optional_minutes_url(row)
+            for row in distinct_minutes_rows(tuple(rows))
+            if on_agenda(row)
+        } - {None}
+        kept = [row for row in rows if _optional_minutes_url(row) in wanted]
+        if kept:
+            scope.update(_temporal_window(months))
+            scope["mode"] = "agenda_of_bills_by_summary"
+            scope["candidate_basis"] = "agenda_title_topic"
+            scope["agenda_terms"] = list(search.bill_numbers)
+        return kept, api_calls, months
 
     def _fetch_bill_by_number(
         self, bill_no: str, *, assembly_term: int, deadline_at: float | None
@@ -1750,6 +1933,16 @@ class LiveAssemblyServices:
 
         rows: list[dict[str, Any]] = []
         api_calls = 0
+        if self._summary_search is not None and self._summary_search.rows and agenda_terms:
+            rows, api_calls, searched_months = self._fetch_summary_bill_meetings(
+                self._summary_search,
+                scope=scope,
+                months=months,
+                assembly_term=assembly_term,
+                deadline_at=deadline_at,
+            )
+            if rows:
+                return rows, api_calls, searched_months
         if agenda_terms:
             agenda_rows, api_calls = self._fetch_agenda_meetings(
                 agenda_terms,
@@ -1787,13 +1980,23 @@ class LiveAssemblyServices:
             return rows, api_calls, months
         # Without a single matching agenda title, fall back to reading every
         # meeting of the window: the topic may only appear in the discussion.
-        searches = [
-            search
-            for date_query in _meeting_date_queries(months, as_of=self._now().date())
-            for search in _meeting_searches(
-                {"DAE_NUM": assembly_term, "CONF_DATE": date_query}, committee
-            )
-        ]
+        # Only a few are read, so those of the committee in charge come before any other.
+        # A window that was asked for is still covered in full.
+        in_charge: tuple[str, ...] = ()
+        if self._summary_search is not None and not committee and not scope.get("explicit"):
+            in_charge = self._summary_search.committees
+            scope["committees_in_charge"] = list(in_charge)
+        searches: list[tuple[MeetingSource, dict[str, str | int]]] = []
+        for date_query in _meeting_date_queries(months, as_of=self._now().date()):
+            window: dict[str, str | int] = {"DAE_NUM": assembly_term, "CONF_DATE": date_query}
+            for name in in_charge or (committee,):
+                searches += [
+                    search
+                    for search in _meeting_searches(window, name)
+                    # The plenary is nobody's in particular, and its agenda names every bill.
+                    if not (in_charge and search[0] is MeetingSource.PLENARY)
+                    and search not in searches
+                ]
         for found in self._fetch_meeting_rows(searches, deadline_at=deadline_at):
             if found is not None:
                 api_calls += 1
@@ -2129,6 +2332,7 @@ def create_live_services(
     client: AssemblyOpenApiClient | None = None,
     max_minutes_per_request: int = 20,
     source_timeout: float = 20.0,
+    bill_summaries: BillSummaries | None = None,
 ) -> ServiceContext:
     """Create the default user-keyed live service and its private local cache."""
     root = Path(
@@ -2155,6 +2359,7 @@ def create_live_services(
         max_minutes_per_request=int(
             os.getenv("KBD_MAX_MINUTES_PER_REQUEST", str(max_minutes_per_request))
         ),
+        bill_summaries=bill_summaries or BillSummaries(FileSummaryShelf(root / "bill-summaries")),
     )
     return ServiceContext(search=live, repository=live, catalog=live)
 

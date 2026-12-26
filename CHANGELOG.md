@@ -4,6 +4,20 @@
 
 ### Added
 
+- Bills are found by why they were filed (제안이유) when no title names the subject. The bills that
+  regulate 비대면진료 are all called "의료법 일부개정법률안", so neither kind of answer found one of
+  them. Exhaustive research now reads the official summary of every other bill of the committee in
+  charge, selects the bills that are about the subject rather than mention it in passing, and adds
+  the sittings that had them on the agenda, up to the merged version (대안) in the plenary. For
+  비대면진료 that is 13 bills and their deliberation in three subcommittee sittings instead of
+  none. From such a sitting only the items on those bills are evidence.
+- `explore_issue` does the same when no title matches, for at most 6 seconds. Bills the committee has
+  decided on are read first, since those were debated. Summaries are kept for the next question. The
+  answer says how many of how many were read, and each bill found this way has its `purpose`.
+- When nothing on the agenda names the subject either, the recent sittings that are read instead are
+  those of the committee in charge, not of any committee. A date range that was asked for is still
+  searched in full.
+- `coverage.levels.bill_summaries` tells how many summaries were read and how many could not be.
 - Audits (국정감사), investigations and hearings are read. They are published in datasets of their own
   that the server never opened: the 22nd Assembly alone has 454 audit minutes. `explore_issue` reads
   the audits of the committee in charge when the agenda search leaves fewer than four remarks, or
@@ -82,6 +96,8 @@
 
 ### Fixed
 
+- Calling a witness forward or stopping the clock is no longer quoted as a remark on the subject when
+  a member, not the chair, says it.
 - Every bill link in an exhaustive result opened an empty page, because it held the ID that this
   program uses instead of the official one.
 - An answer that quoted audits kept from an earlier question also said that no audit was read.

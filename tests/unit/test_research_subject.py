@@ -17,7 +17,7 @@ from kasm.research.collector import CollectionCoverage, MetadataCollection
 from kasm.research.contracts import CoverageLedger, EvidenceCoverage, EvidenceType
 from kasm.research.coverage_view import public_coverage
 from kasm.research.engine import _strict_filter
-from kasm.research.finalizer import _audit_pages_on_subject
+from kasm.research.finalizer import _pages_on_subject
 from kasm.research.planner import plan_research
 from kasm.research.resolver import resolve_metadata_candidates
 from kasm.research.subject import keep_subject, mentions, subject_concepts
@@ -151,8 +151,8 @@ def test_only_the_audit_pages_with_the_subject_are_evidence() -> None:
     turn = _turn(4, "채용절차법을 지켜야 합니다.")
     prepared = SimpleNamespace(
         meetings=(
-            SimpleNamespace(id="m", meeting_type="audit"),
-            SimpleNamespace(id="other", meeting_type="committee"),
+            SimpleNamespace(id="m", meeting_type="audit", source_url="https://record/m"),
+            SimpleNamespace(id="other", meeting_type="committee", source_url="https://record/o"),
         ),
         speeches=(
             SimpleNamespace(speech=replace(turn, source_locator="p.4:9-80|p.5:0-12")),
@@ -161,7 +161,12 @@ def test_only_the_audit_pages_with_the_subject_are_evidence() -> None:
     )
 
     # Pages of an ordinary sitting stay complete, so it is not listed here.
-    assert _audit_pages_on_subject(prepared) == {"m": {"p.4", "p.5"}}  # type: ignore[arg-type]
+    assert _pages_on_subject(prepared, ()) == {"m": {"p.4", "p.5"}}  # type: ignore[arg-type]
+    # A sitting selected for one bill on its agenda has other pages too.
+    assert _pages_on_subject(prepared, {"https://record/o"}) == {  # type: ignore[arg-type]
+        "m": {"p.4", "p.5"},
+        "other": {"p.4"},
+    }
 
 
 def _bill(number: str, committee: str) -> dict[str, Any]:
