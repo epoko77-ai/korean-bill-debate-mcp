@@ -79,8 +79,11 @@ def bill_from_open_assembly_row(
     digits = "".join(character for character in age if character.isdigit())
     if not digits:
         raise ValueError("Open Assembly bill AGE is invalid")
+    # The bill page opens only for the official ID (PRC_…). With the ID used in this
+    # program the site answers with an empty page.
+    page_id = _first(row, "BILL_ID") or bill_id
     official_url = _first(row, "DETAIL_LINK", "LINK_URL") or (
-        f"https://likms.assembly.go.kr/bill/billDetail.do?billId={bill_id}"
+        f"https://likms.assembly.go.kr/bill/billDetail.do?billId={page_id}"
     )
     return Bill(
         id=bill_id,

@@ -82,6 +82,9 @@
 
 ### Fixed
 
+- Every bill link in an exhaustive result opened an empty page, because it held the ID that this
+  program uses instead of the official one.
+- An answer that quoted audits kept from an earlier question also said that no audit was read.
 - The core of an exhaustive result quotes what was said on the subject. It took the earliest record
   of each kind, which for speeches is the chair opening a sitting. At most two remarks of one person
   are quoted.

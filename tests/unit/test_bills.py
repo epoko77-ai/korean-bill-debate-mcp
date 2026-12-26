@@ -29,6 +29,15 @@ def test_open_assembly_bill_mapping_and_status() -> None:
     assert bill.id == "kna:bill:2200001"
 
 
+def test_the_bill_link_holds_the_official_id() -> None:
+    row = {"BILL_ID": "PRC_X1", "BILL_NO": "2200330", "BILL_NAME": "가 법률안", "AGE": "22"}
+
+    bill = bill_from_open_assembly_row(row, source_hash="a" * 64)
+
+    assert bill.official_url.endswith("billDetail.do?billId=PRC_X1")
+    assert bill.id == "kna:bill:2200330"
+
+
 def test_official_minutes_agenda_bootstraps_bill_nodes() -> None:
     meeting = Meeting(
         "m",
