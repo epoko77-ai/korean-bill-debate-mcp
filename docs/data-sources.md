@@ -50,7 +50,9 @@ bill, document, or page is present thereafter.
 Which audits are read depends on the tool. `explore_issue` reads up to 9 for an ordinary question and
 up to 12 when the question asks about audits; `research_pagination` continues with the rest.
 Exhaustive research reads all audits of at most two committees: those that handle at least a fifth
-of the selected bills.
+of the selected bills. When no bill was selected and no committee is named, a short list of subjects
+in `kasm/audits.py` names the committee; a subject that is not listed needs the committee in the
+question.
 
 The server does not use the search pages of the minutes and bill-information sites and does not
 collect them in bulk, because both ask crawlers to stay away. It downloads the documents that official

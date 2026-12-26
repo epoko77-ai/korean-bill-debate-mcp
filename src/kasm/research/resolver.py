@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from kasm.adapters.korea.sources import MeetingSource, classify_meeting
-from kasm.audits import split_audit_question
+from kasm.audits import committees_of_subject, split_audit_question
 from kasm.search.law_names import full_law_titles
 from kasm.search.terminology import committee_names
 
@@ -213,7 +213,9 @@ class MetadataCandidateResolver:
         else:
             meetings = _with_audits(
                 _resolve_set(MetadataKind.MEETING, collection.meetings, criteria),
-                criteria.committees or _committees_in_charge(bills),
+                criteria.committees
+                or _committees_in_charge(bills)
+                or committees_of_subject(plan.contract.query),
             )
         return MetadataResolution(
             query=plan.contract.query,

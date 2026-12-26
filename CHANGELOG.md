@@ -10,7 +10,9 @@
   first when the question says "국정감사에서". `search_speeches`, `list_meetings` and `get_speech`
   cover them too. An answer says how many audits were found and read. Exhaustive research reads every
   audit of the committees that handle the selected bills, or of the committee named in the question,
-  and keeps the turns on the subject with the question or answer next to them.
+  and keeps the turns on the subject with the question or answer next to them. When no bill title has
+  the subject and no committee is named, the words of the question decide whose audits are read:
+  비대면진료 belongs to 보건복지위원회. The choice never narrows a search.
 - `coverage.levels` tells what is complete in an exhaustive result that is "partial" as a whole: the
   official lists, the selected documents, and the documents whose title names something else.
 

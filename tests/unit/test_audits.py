@@ -11,7 +11,13 @@ import pytest
 from kasm.adapters.korea.client import ApiPage
 from kasm.adapters.korea.fetcher import FetchedMinutes
 from kasm.adapters.korea.sources import DATASET_BY_SOURCE, MeetingSource, classify_meeting
-from kasm.audits import audits_to_read, committees_of_bills, split_audit_question
+from kasm.audits import (
+    audits_to_read,
+    committees_of_bills,
+    committees_of_subject,
+    split_audit_question,
+)
+from kasm.core.issue_digest import build_issue_digest
 from kasm.live import LiveAssemblyServices
 from kasm.storage.database import Database
 
@@ -156,6 +162,45 @@ def test_an_audit_question_is_answered_from_the_audits(tmp_path: Any) -> None:
     assert result["live_refresh"]["audits"]["found"] == 2
     assert result["live_refresh"]["audits"]["read"] == 2
     assert len(downloaded) == 2
+
+
+@pytest.mark.parametrize(
+    ("query", "committees"),
+    (
+        ("비대면진료 논의", (WELFARE,)),
+        ("전세사기 피해자", ("국토교통위원회",)),
+        ("건설현장 중대재해", ("기후에너지환경노동위원회",)),
+        # Equally long words leave both.
+        ("인공지능 중소기업", ("과학기술정보방송통신위원회", "산업통상자원중소벤처기업위원회")),
+        ("국회 의사일정", ()),
+        ("드론 규제", ()),
+    ),
+)
+def test_the_subject_names_the_committee_that_audits_it(
+    query: str, committees: tuple[str, ...]
+) -> None:
+    assert committees_of_subject(query) == committees
+
+
+@pytest.mark.parametrize("query", ("2025년 국정감사에서 비대면진료 논의", "비대면진료 논의"))
+def test_a_subject_in_no_bill_title_still_reaches_the_audits(tmp_path: Any, query: str) -> None:
+    service, _downloaded = _service(tmp_path, {"2025-10-14": REMOTE})
+
+    result = service.explore_issue(query, limit=5)
+
+    assert {"김윤", "정은경"} <= {speech["speaker"] for speech in result["speeches"]}
+    assert result["live_refresh"]["audits"]["committees"] == [WELFARE]
+
+
+def test_audits_kept_from_an_earlier_question_are_not_called_unread() -> None:
+    audit = {"meeting_id": "m", "title": "2025년 국정감사 보건복지위원회", "date": "2025-10-14"}
+    payload = {"answer_brief": {"stages": {"audit": {"meetings": [audit]}}}, "live_refresh": {}}
+
+    digest = build_issue_digest(payload, detail="standard", terms=("의대",))
+
+    assert digest["checked"][0]["meetings_read"] == digest["checked"][0]["meetings_found"] == 1
+    assert any("받아 둔 1건" in line for line in digest["limits"])
+    assert not any("읽지 않았습니다" in line for line in digest["limits"])
 
 
 def test_audits_fill_in_when_the_agenda_search_finds_almost_nothing(tmp_path: Any) -> None:
