@@ -4,6 +4,17 @@
 
 ### Added
 
+- `explore_issue` also looks for bills by their summary when only one or two titles name the subject,
+  and says how many it added. It does not wait for them: summaries that were kept count at once, and
+  the rest are read beside the minutes, for the end of the answer and for the next question. One
+  question requests at most 1,000 summaries on the key of its user. When the daily number of requests
+  of a key is used up, the answer says so.
+- When neither the question nor a bill title tells which committee is in charge, the summaries that
+  earlier questions have read decide. More everyday words name their committee, and 키오스크 and
+  전동킥보드 are searched for by their legal names too.
+- For bills found by summary, `decisions` says what became of the version a committee merged them into
+  (대안): the committee's decision, the vote in the plenary and the promulgation. The bills themselves
+  only say "대안반영폐기". One of their committee sittings is read besides the subcommittees.
 - Bills are found by why they were filed (제안이유) when no title names the subject. The bills that
   regulate 비대면진료 are all called "의료법 일부개정법률안", so neither kind of answer found one of
   them. Exhaustive research now reads the official summary of every other bill of the committee in
@@ -32,6 +43,8 @@
 
 ### Changed
 
+- Requests to the official API share open connections. Many small requests take a third less time, and
+  a connection from before a server pause is never reused.
 - Exhaustive research reads PDFs with PDFium and parses the complete minutes at once, as the quick
   answers do. A 61-page sitting takes 0.3 seconds instead of 5.5. Quotations keep their spaces, the
   running title of a page is no longer part of a remark, the attendance list is no longer part of
@@ -96,6 +109,9 @@
 
 ### Fixed
 
+- The plenary that passed a committee's merged version (대안) was missing from the meetings of the bills
+  found by summary. Rows of one meeting that have been put together start with the bill number, which
+  the rule for merged titles did not expect.
 - Calling a witness forward or stopping the clock is no longer quoted as a remark on the subject when
   a member, not the chair, says it.
 - Every bill link in an exhaustive result opened an empty page, because it held the ID that this

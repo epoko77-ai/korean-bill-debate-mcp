@@ -54,12 +54,15 @@ of the selected bills. When no bill was selected and no committee is named, a sh
 in `kasm/audits.py` names the committee; a subject that is not listed needs the committee in the
 question.
 
-A bill title names the law that is amended, not the subject. When no title names the subject, the
-server reads the summary (제안이유 및 주요내용) of the other bills of the committee in charge through
+A bill title names the law that is amended, not the subject. When fewer than three titles name the
+subject (in exhaustive research on a subject: for every bill whose title does not), the server reads the summary (제안이유 및 주요내용) of the other bills of the committee in charge through
 the official API, one request per bill with the user's key. A committee has up to about 3,000 bills
-in a term. Exhaustive research reads for at most 2 minutes, about 50 a second; `explore_issue` stops
-after 6 seconds. Only the text of the summaries is kept, one file per committee, so each is requested
-once. Without a committee, named in the question or known for the subject, no summaries are read.
+in a term. Exhaustive research reads for at most 2 minutes, about 70 a second. `explore_issue` waits at most 6
+seconds, goes on beside the minutes, and requests at most 1,000 summaries per question. Only the text
+of the summaries is kept, one file per committee, so each is requested once. The committee is the one
+named in the question, the one that handles the titled bills, or the one known for the subject;
+otherwise the summaries kept so far decide, and without any of these none are requested. The official
+API limits the requests of a key per day (`ERROR-337`); we have not found the number published.
 
 The server does not use the search pages of the minutes and bill-information sites and does not
 collect them in bulk, because both ask crawlers to stay away. It downloads the documents that official

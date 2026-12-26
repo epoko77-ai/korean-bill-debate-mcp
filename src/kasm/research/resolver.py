@@ -43,7 +43,8 @@ SUMMARY_NOT_READ = "summary_not_read"
 _AGENDA_OF_BILL = "agenda_of_bill_by_summary:"
 
 
-_MERGED = re.compile(r"(?:\d{1,3}\.\s*)?(?P<title>[^()]+?)\s*\(대안\)")
+# Meeting rows that have been put together start with the bill number: "2214616 56. 의료법 ...".
+_MERGED = re.compile(r"(?:\d{7}\s+)?(?:\d{1,3}\.\s*)?(?P<title>[^()]+?)\s*\(대안\)")
 
 
 class ExactBillNotFoundError(ValueError):
@@ -411,6 +412,31 @@ def agenda_matcher(
         return tuple(sorted({*listed_numbers, *versions}))
 
     return on_agenda
+
+
+def merged_versions(
+    bills: Iterable[Mapping[str, Any]], meetings: Iterable[Mapping[str, Any]]
+) -> dict[str, tuple[str, ...]]:
+    """Return the number of each committee's own version (대안) with the *bills* it replaced.
+
+    The number stands in the agenda of the plenary that disposed of them all on one day.
+    """
+
+    replaced: dict[tuple[str, str], list[str]] = {}
+    for bill in bills:
+        if "대안" in str(bill.get("PROC_RESULT") or "") and bill.get("PROC_DT"):
+            key = (title_key(str(bill.get("BILL_NAME") or "")), str(bill["PROC_DT"]))
+            replaced.setdefault(key, []).append(str(bill.get("BILL_NO") or ""))
+    found: dict[str, tuple[str, ...]] = {}
+    for meeting in meetings:
+        held_on = str(meeting.get("CONF_DATE") or meeting.get("CONF_DT") or "")[:10]
+        agenda = str(meeting.get("agenda_text") or meeting.get("SUB_NAME") or "")
+        for line in agenda.splitlines():
+            merged = replaced.get((title_key(merged_title(line)), held_on))
+            number = re.search(r"의안번호\s*(\d{7})(?!\d)", line)
+            if merged and number:
+                found[number[1]] = tuple(sorted(merged))
+    return found
 
 
 def _with_agendas(

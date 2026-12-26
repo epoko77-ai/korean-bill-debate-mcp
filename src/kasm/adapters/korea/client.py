@@ -15,6 +15,7 @@ from time import sleep, time
 from typing import Any
 
 from kasm import __version__
+from kasm.adapters.korea.connections import KeptConnections
 from kasm.core.files import write_atomically
 
 OPEN_ASSEMBLY_BASE_URL = "https://open.assembly.go.kr/portal/openapi"
@@ -23,6 +24,8 @@ _USER_AGENT = f"Mozilla/5.0 (compatible; KASM/{__version__})"
 # without another try a single drop would fail the whole answer.
 _CONNECTION_ATTEMPTS = 3
 _RETRY_DELAY_SECONDS = 0.5
+# Shared by all clients: a connection belongs to the server, the key to the request.
+_CONNECTIONS = KeptConnections()
 
 
 class AssemblyApiError(RuntimeError):
@@ -85,7 +88,7 @@ class AssemblyOpenApiClient:
         cache_dir: str | Path | None = None,
         timeout: float = 30.0,
         cache_ttl_seconds: float = 900.0,
-        opener: Callable[..., Any] = urllib.request.urlopen,
+        opener: Callable[..., Any] = _CONNECTIONS.open,
     ) -> None:
         self.api_key = (
             api_key or os.getenv("ASSEMBLY_OPEN_API_KEY") or _dotenv_key() or _stored_key()
