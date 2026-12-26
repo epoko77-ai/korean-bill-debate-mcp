@@ -483,10 +483,13 @@ def _bill(item: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _decisions(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """List the dated decisions on a named measure; elsewhere each bill's status says enough."""
+    """List the dated decisions on a named measure, or on the version that merged the bills.
+
+    Elsewhere the status of each bill says enough.
+    """
 
     if not payload.get("target_resolution"):
-        return []
+        return [dict(item) for item in _mappings(payload.get("merged_decisions"))]
     processing = _mapping(_mapping(payload.get("answer_brief")).get("processing"))
     rows: dict[tuple[str, ...], dict[str, Any]] = {}
     for item in _mappings(processing.get("timeline")):
@@ -578,20 +581,28 @@ def _summary_limits(summaries: Mapping[str, Any]) -> list[str]:
     if not considered:
         return []
     names = "·".join(str(name) for name in summaries.get("committees") or ())
-    found = len(summaries.get("found") or ())
+    titled = _integer(summaries.get("titled"))
+    found = max(0, len(summaries.get("found") or ()) - titled)
     read = (
         f"{names} 법안 {considered:,}건 가운데 {considered - unread:,}건의 제안이유를 읽고"
         if unread
         else f"{names} 법안 {considered:,}건의 제안이유를 모두 읽고"
     )
     limits = [
-        f"제목에 주제어가 있는 법안이 없어 {read} "
+        f"제목에 주제어가 있는 법안이 {titled}건뿐이라 {read} "
+        + (f"{found}건을 더 찾았습니다." if found else "찾았지만 더 나오지 않았습니다.")
+        if titled
+        else f"제목에 주제어가 있는 법안이 없어 {read} "
         + (f"{found}건을 골랐습니다." if found else "찾았지만 이 주제의 법안이 없었습니다.")
     ]
-    if unread:
+    if unread and summaries.get("daily_limit"):
         limits.append(
-            f"제안이유 {unread:,}건은 시간 안에 읽지 못했습니다. 같은 질문을 다시 하면 이어서 "
-            "읽습니다."
+            f"오늘 이 API 키로 부를 수 있는 횟수를 다 써서 제안이유 {unread:,}건은 읽지 "
+            "못했습니다. 내일 같은 질문을 다시 하면 이어서 읽습니다."
+        )
+    elif unread:
+        limits.append(
+            f"제안이유 {unread:,}건은 아직 읽지 못했습니다. 같은 질문을 다시 하면 이어서 읽습니다."
         )
     return limits
 

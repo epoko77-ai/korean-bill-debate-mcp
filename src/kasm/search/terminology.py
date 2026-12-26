@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
-TERMINOLOGY_VERSION: Final = "2026.12.2"
+TERMINOLOGY_VERSION: Final = "2026.12.3"
 MAX_TERMINOLOGY_INPUT_CHARS: Final = 1_000
 MAX_TERMINOLOGY_EXPANSIONS: Final = 64
 
@@ -864,6 +864,18 @@ _CONCEPTS: Final = (
         "전기통신금융사기",
         TermCategory.ISSUE,
         ("보이스피싱",),
+    ),
+    TerminologyConcept(
+        "self_service_kiosk",
+        "무인정보단말기",
+        TermCategory.ISSUE,
+        ("키오스크",),
+    ),
+    TerminologyConcept(
+        "personal_mobility_device",
+        "개인형 이동장치",
+        TermCategory.ISSUE,
+        ("전동킥보드",),
     ),
 )
 
