@@ -11,9 +11,10 @@ from typing import Any
 
 import pytest
 
-from kasm.adapters.korea.bills import BILL_DATASET
+from kasm.adapters.korea.bills import BILL_DATASET, BILL_STATUS_DATASET
 from kasm.adapters.korea.client import ApiPage
 from kasm.adapters.korea.parser import PARSER_VERSION
+from kasm.adapters.korea.pipeline import distinct_minutes_rows
 from kasm.adapters.korea.sources import DATASET_BY_SOURCE, MeetingSource
 from kasm.adapters.korea.summaries import SUMMARY_DATASET, BillSummaries, FileSummaryShelf
 from kasm.core.issue_digest import build_issue_digest
@@ -32,6 +33,7 @@ from kasm.research.resolver import (
     agenda_matcher,
     bills_to_check_by_summary,
     merged_title,
+    merged_versions,
     resolve_metadata_candidates,
     selected_for_bills,
 )
@@ -74,6 +76,7 @@ class SummaryClient:
         self.bills = bills
         self.meetings = meetings
         self.broken = broken
+        self.statuses: tuple[dict[str, Any], ...] = ()
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def fetch_page(
@@ -101,11 +104,18 @@ class SummaryClient:
                 if values.get("COMMITTEE") == WELFARE
                 or str(values.get("BILL_NAME") or "없음") in row["BILL_NAME"]
             ]
-        elif dataset == DATASET_BY_SOURCE[MeetingSource.COMMITTEE]:
+        elif dataset == BILL_STATUS_DATASET:
+            rows = [row for row in self.statuses if row["BILL_NO"] == values.get("BILL_NO")]
+        elif dataset in (
+            DATASET_BY_SOURCE[MeetingSource.COMMITTEE],
+            DATASET_BY_SOURCE[MeetingSource.PLENARY],
+        ):
+            plenary = dataset == DATASET_BY_SOURCE[MeetingSource.PLENARY]
             rows = [
                 row
                 for row in self.meetings
-                if str(values.get("SUB_NAME", "")) in row["SUB_NAME"]
+                if (row["CLASS_NAME"] == "국회본회의") is plenary
+                and str(values.get("SUB_NAME", "")) in row["SUB_NAME"]
                 and row["CONF_DATE"].startswith(str(values.get("CONF_DATE", "")))
             ]
         return ApiPage(dataset, page, page_size, len(rows), tuple(rows), "https://fixture", dataset)
@@ -311,6 +321,19 @@ def test_a_merged_version_is_recognised_by_its_title() -> None:
         == "의료법 일부개정법률안"
     )
     assert merged_title("1. 의료법 일부개정법률안(김윤 의원 대표발의)(의안번호 2212915)") == ""
+
+
+@pytest.mark.parametrize("put_together", (False, True))
+def test_the_merged_version_is_found_in_the_plenary_that_passed_it(put_together: bool) -> None:
+    bills = [_bill("2209209", **MERGED), _bill("2209941", **MERGED), _bill("2222686")]
+    meeting = _meeting(1, "2025-12-02", "56. 의료법 일부개정법률안(대안)(의안번호 2214616)")
+    del meeting["agenda_text"]
+    # Putting the rows of one meeting together sets the bill number before each item.
+    (row,) = distinct_minutes_rows((meeting,)) if put_together else (meeting,)
+
+    assert agenda_matcher(bills)(row)
+    assert merged_versions(bills, [row]) == {"2214616": ("2209209", "2209941")}
+    assert merged_versions(bills, [{**row, "CONF_DATE": "2025-12-09"}]) == {}
 
 
 def test_a_meeting_is_found_through_the_bill_on_its_agenda() -> None:
@@ -521,7 +544,9 @@ def test_a_question_finds_bills_whose_title_does_not_name_the_subject(tmp_path) 
         "committees": [WELFARE],
         "considered": 3,
         "unread": 0,
+        "titled": 0,
         "found": ["2200001"],
+        "daily_limit": False,
     }
     assert any("3건의 제안이유를 모두 읽고 1건" in limit for limit in digest["limits"])
     assert service.last_refresh["temporal_scope"]["mode"] == "agenda_of_bills_by_summary"
@@ -591,4 +616,108 @@ def test_a_question_is_answered_when_the_summaries_are_refused(tmp_path) -> None
     digest = build_issue_digest(result, detail="standard", terms=("비대면진료",))
 
     assert not digest.get("bills")
-    assert any("제안이유 3건은 시간 안에 읽지 못했습니다" in limit for limit in digest["limits"])
+    # The number of requests a key may make in a day is up; trying again now would not help.
+    assert any("제안이유 3건은 읽지 못했습니다. 내일" in limit for limit in digest["limits"])
+
+
+def test_a_reading_goes_on_until_it_is_closed_and_keeps_what_it_read(tmp_path) -> None:
+    numbers = [f"22{number:05d}" for number in range(30)]
+    client = SummaryClient(dict.fromkeys(numbers, "가"))
+    summaries = BillSummaries(FileSummaryShelf(tmp_path))
+
+    def begin(**options: Any) -> Any:
+        return summaries.begin(
+            client,
+            assembly_term=22,
+            committee=WELFARE,
+            bill_numbers=numbers,
+            seconds=9.0,
+            **options,
+        )
+
+    # Each question asks for a limited number on the key of its user.
+    first = begin(most=10)
+    assert len(first.so_far().texts) == 10
+    assert len(first.close().unread) == 20
+    assert len(client.read) == 10
+
+    # What the earlier question read is there at once and is not counted again.
+    second = begin(most=15)
+    assert len(second.so_far(0.0).texts) >= 10
+    second.so_far()
+    assert len(second.close().texts) == 25
+    assert len(set(client.read)) == len(client.read) == 25
+
+
+def test_a_few_titled_bills_do_not_end_the_search(tmp_path) -> None:
+    client = _committee_client()
+    client.bills = (*client.bills, _bill("2200009", "비대면진료 지원에 관한 법률안"))
+    client.texts["2200009"] = TELEMEDICINE
+    service = _service(tmp_path, client)
+
+    result = service.explore_issue("비대면진료 법안 논의 정리해줘", limit=5)
+    digest = build_issue_digest(result, detail="standard", terms=("비대면진료",))
+
+    # The bill that says so in its title comes first.
+    assert [bill["bill_no"] for bill in digest["bills"]] == ["2200009", "2200001"]
+    assert any("1건뿐이라" in limit and "1건을 더 찾" in limit for limit in digest["limits"])
+
+
+def test_kept_summaries_show_which_committee_is_in_charge(tmp_path) -> None:
+    client = _committee_client()
+    client.texts["2200001"] = TELEMEDICINE.replace("비대면진료", "무지개다리")
+    service = _service(tmp_path, client)
+    question = "무지개다리 법안 논의 정리해줘"
+
+    def committees() -> list[str]:
+        result = service.explore_issue(question, limit=5)
+        return result["live_refresh"]["bill_summaries"]["committees"]
+
+    assert committees() == []
+    service.explore_issue(question, limit=5, committee=WELFARE)
+    asked = len(client.read)
+
+    assert committees() == [WELFARE]
+    assert len(client.read) == asked
+
+
+def test_the_answer_says_what_became_of_the_merged_bill(tmp_path) -> None:
+    client = _committee_client()
+    plenary = {
+        **_meeting(3, "2025-12-02", "56. 의료법 일부개정법률안(대안)(의안번호 2214616)"),
+        "TITLE": "제22대 제429회 제14차 국회본회의",
+        "CLASS_NAME": "국회본회의",
+        "COMM_NAME": "",
+    }
+    del plenary["agenda_text"]
+    client.meetings = (*client.meetings, plenary)
+    client.statuses = (
+        {
+            "BILL_NO": "2214616",
+            "BILL_NM": "의료법 일부개정법률안(대안)(보건복지위원장)",
+            "COMMITTEE_NM": WELFARE,
+            "PROC_RESULT_CD": "원안가결",
+            "YES_TCNT": 226,
+            "NO_TCNT": 4,
+            "BLANK_TCNT": None,
+            "COMMITTEE_PROC_DT": "2025-11-20",
+            "RGS_PROC_DT": "2025-12-02",
+            "ANNOUNCE_DT": None,
+        },
+    )
+
+    result = _service(tmp_path, client).explore_issue("비대면진료 법안 논의 정리해줘", limit=5)
+    digest = build_issue_digest(result, detail="standard", terms=("비대면진료",))
+
+    assert digest["decisions"] == [
+        {
+            "date": "2025-11-20",
+            "bill_no": "2214616",
+            "event": "보건복지위원회 의결: 의료법 일부개정법률안(대안) (2200001 반영)",
+        },
+        {
+            "date": "2025-12-02",
+            "bill_no": "2214616",
+            "event": "본회의 원안가결: 의료법 일부개정법률안(대안) (찬성 226, 반대 4)",
+        },
+    ]

@@ -11,11 +11,13 @@ import gzip
 import hashlib
 import json
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import copy_context
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from typing import Any, Final, Protocol
 
 from kasm.core.concurrency import run_all
@@ -24,6 +26,9 @@ SUMMARY_DATASET: Final = "BPMBILLSUMMARY"
 # One small request per bill, answered in a fifth of a second.
 _CONCURRENCY: Final = 12
 _MAX_FAILURES: Final = 5
+_LAST_REQUESTS_SECONDS: Final = 2.0
+_SHELF_CONCURRENCY: Final = 8
+_DAILY_LIMIT: Final = "ERROR-337"
 
 
 class SummaryClient(Protocol):
@@ -67,10 +72,95 @@ class FileSummaryShelf:
 
 @dataclass(frozen=True, slots=True)
 class SummaryReading:
-    """The summaries of the bills asked for, and the bills that could not be read in time."""
+    """The summaries of the bills asked for, and the bills that were not read."""
 
     texts: Mapping[str, str]
     unread: tuple[str, ...] = ()
+    # The user's key has no requests left today.
+    daily_limit: bool = False
+
+
+class SummaryRead:
+    """A reading that goes on in the background until it is closed."""
+
+    def __init__(
+        self,
+        client: SummaryClient,
+        numbers: Sequence[str],
+        known: Mapping[str, str],
+        *,
+        most: int | None,
+        may_go_on: Callable[[], bool],
+        keep: Callable[[Mapping[str, str]], None],
+    ) -> None:
+        self._client = client
+        self._numbers = numbers
+        self._texts = {number: known[number] for number in numbers if number in known}
+        self._new: dict[str, str] = {}
+        missing = [number for number in numbers if number not in known][:most]
+        self._missing = iter(missing)
+        self._may_go_on = may_go_on
+        self._keep = keep
+        self._lock = Lock()
+        self._stopped = Event()
+        self._failures = 0
+        self._daily_limit = False
+        workers = min(_CONCURRENCY, len(missing))
+        self._pool = ThreadPoolExecutor(max(1, workers), thread_name_prefix="kbd-summary")
+        # Each worker sees the caller's context, which carries the API key of a hosted request.
+        self._workers = [
+            self._pool.submit(copy_context().run, self._work) for _ in range(workers)
+        ]
+
+    def so_far(self, seconds: float | None = None) -> SummaryReading:
+        """Return what has been read after at most *seconds*, or once all is read."""
+
+        wait(self._workers, timeout=seconds)
+        with self._lock:
+            texts = {**self._texts, **self._new}
+            return SummaryReading(
+                {number: texts[number] for number in self._numbers if number in texts},
+                tuple(number for number in self._numbers if number not in texts),
+                self._daily_limit,
+            )
+
+    def close(self) -> SummaryReading:
+        """Stop reading, keep what is new for the next question, and return all of it."""
+
+        self._stopped.set()
+        reading = self.so_far(_LAST_REQUESTS_SECONDS)
+        self._pool.shutdown(wait=False, cancel_futures=True)
+        with self._lock:
+            new, self._new = self._new, {}
+            self._texts |= new
+        # A bill filed this week may not have its reasons yet, so an empty answer is not kept.
+        if new := {number: text for number, text in new.items() if text}:
+            self._keep(new)
+        return reading
+
+    def _work(self) -> None:
+        while not self._stopped.is_set() and self._may_go_on():
+            with self._lock:
+                number = next(self._missing, None)
+            if number is None:
+                return
+            try:
+                page = self._client.fetch_page(
+                    SUMMARY_DATASET, page=1, page_size=5, parameters={"BILL_NO": number}
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                self._note_failure(exc)
+                continue
+            text = next((str(row.get("SUMMARY") or "").strip() for row in page.rows), "")
+            with self._lock:
+                self._new[number] = text
+
+    def _note_failure(self, exc: Exception) -> None:
+        with self._lock:
+            self._failures += 1
+            self._daily_limit = self._daily_limit or _DAILY_LIMIT in str(exc)
+            if self._daily_limit or self._failures >= _MAX_FAILURES:
+                self._stopped.set()
 
 
 class BillSummaries:
@@ -82,6 +172,32 @@ class BillSummaries:
         self._shelf = shelf
         self._clock = clock
 
+    def begin(
+        self,
+        client: SummaryClient,
+        *,
+        assembly_term: int,
+        committee: str,
+        bill_numbers: Iterable[str],
+        seconds: float,
+        most: int | None = None,
+    ) -> SummaryRead:
+        """Start reading *bill_numbers*, the first ones first, for at most *seconds*.
+
+        At most *most* summaries are requested; those that were kept do not count.
+        """
+
+        name = _shelf_name(assembly_term, committee)
+        stop_at = self._clock() + seconds
+        return SummaryRead(
+            client,
+            tuple(dict.fromkeys(bill_numbers)),
+            self._load(name),
+            most=most,
+            may_go_on=lambda: self._clock() < stop_at,
+            keep=partial(self._save, name),
+        )
+
     def read(
         self,
         client: SummaryClient,
@@ -91,47 +207,27 @@ class BillSummaries:
         bill_numbers: Iterable[str],
         seconds: float,
     ) -> SummaryReading:
-        """Return the summaries of *bill_numbers*, the first ones first if time runs out."""
+        """Return the summaries of *bill_numbers* that can be read within *seconds*."""
 
-        numbers = tuple(dict.fromkeys(bill_numbers))
-        name = _shelf_name(assembly_term, committee)
-        known = self._load(name)
-        missing = [number for number in numbers if number not in known]
-        fetched = self._fetch(client, missing, stop_at=self._clock() + seconds)
-        # A bill filed this week may not have its reasons yet, so an empty answer is not kept.
-        if new := {number: text for number, text in fetched.items() if text}:
-            self._save(name, new)
-        texts = {**known, **fetched}
-        return SummaryReading(
-            {number: texts[number] for number in numbers if number in texts},
-            tuple(number for number in numbers if number not in texts),
+        reading = self.begin(
+            client,
+            assembly_term=assembly_term,
+            committee=committee,
+            bill_numbers=bill_numbers,
+            seconds=seconds,
         )
+        try:
+            reading.so_far()
+        finally:
+            result = reading.close()
+        return result
 
-    def _fetch(
-        self, client: SummaryClient, numbers: list[str], *, stop_at: float
-    ) -> dict[str, str]:
-        failures: list[str] = []
-        refused = Event()
+    def kept(self, assembly_term: int, committees: Sequence[str]) -> dict[str, dict[str, str]]:
+        """Return the summaries that earlier questions have read, by committee."""
 
-        def fetch(number: str) -> str | None:
-            if refused.is_set() or self._clock() >= stop_at:
-                return None
-            try:
-                page = client.fetch_page(
-                    SUMMARY_DATASET, page=1, page_size=5, parameters={"BILL_NO": number}
-                )
-            except (OSError, RuntimeError, ValueError):
-                # The day's request limit answers every further call the same way.
-                failures.append(number)
-                if len(failures) >= _MAX_FAILURES:
-                    refused.set()
-                return None
-            return next((str(row.get("SUMMARY") or "").strip() for row in page.rows), "")
-
-        texts = run_all([partial(fetch, number) for number in numbers], limit=_CONCURRENCY)
-        return {
-            number: text for number, text in zip(numbers, texts, strict=True) if text is not None
-        }
+        names = [_shelf_name(assembly_term, committee) for committee in committees]
+        found = run_all([partial(self._load, name) for name in names], limit=_SHELF_CONCURRENCY)
+        return {name: texts for name, texts in zip(committees, found, strict=True) if texts}
 
     def _load(self, name: str) -> dict[str, str]:
         if self._shelf is None:
@@ -164,6 +260,7 @@ __all__ = [
     "SUMMARY_DATASET",
     "BillSummaries",
     "FileSummaryShelf",
+    "SummaryRead",
     "SummaryReading",
     "SummaryShelf",
 ]

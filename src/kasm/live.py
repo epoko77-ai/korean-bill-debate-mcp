@@ -8,7 +8,7 @@ import re
 import time
 import urllib.parse
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
@@ -32,7 +32,12 @@ from kasm.adapters.korea.sources import (
     MeetingSource,
     classify_meeting,
 )
-from kasm.adapters.korea.summaries import BillSummaries, FileSummaryShelf
+from kasm.adapters.korea.summaries import (
+    BillSummaries,
+    FileSummaryShelf,
+    SummaryRead,
+    SummaryReading,
+)
 from kasm.app import (
     LocalServices,
     infer_bill_title_query,
@@ -42,6 +47,7 @@ from kasm.app import (
     subject_words,
 )
 from kasm.audits import (
+    STANDING_COMMITTEES,
     audits_to_read,
     committees_of_bills,
     committees_of_subject,
@@ -61,7 +67,7 @@ from kasm.research.assembly_terms import (
 )
 from kasm.research.relevance import is_generic_term, is_policy_action
 from kasm.research.request_scope import requested_stages
-from kasm.research.resolver import agenda_matcher
+from kasm.research.resolver import agenda_matcher, merged_versions
 from kasm.research.subject import bills_on_subject, purpose_of, subject_concepts
 from kasm.search.law_names import everyday_law_names, law_name_steps
 from kasm.search.lexical import WORDS, query_terms
@@ -161,6 +167,13 @@ _ASKED_AUDIT_LIMIT = 12
 _ASKED_AUDIT_SECONDS = 15.0
 # Only the first questions on a committee read its bill summaries; later ones find them kept.
 _SUMMARY_SECONDS = 6.0
+# Then the reading goes on beside the minutes, for the end of the answer and the next question.
+_SUMMARY_BACKGROUND_SECONDS = 25.0
+# Each summary is one request on the key of the person asking, whose daily number is limited.
+_NEW_SUMMARIES_PER_QUESTION = 1000
+_FEW_TITLED_BILLS = 3
+_MAX_SUMMARY_COMMITTEES = 2
+_MERGED_BILL_LIMIT = 3
 _SPEECH_ID = re.compile(
     r"(?P<meeting>kna:(?P<term>\d+):(?P<kind>[a-z]+):(?P<date>\d{4}-\d{2}-\d{2}):.+):speech-\d+"
 )
@@ -189,21 +202,37 @@ class _SummarySearch:
     committees: tuple[str, ...]
     considered: int
     unread: int
-    # Official rows of the bills on the subject, most mentions first, and what each one does.
+    # Official rows of the bills on the subject and what each one does. The bills whose title
+    # names the subject come first, then those with the most mentions.
     rows: tuple[dict[str, Any], ...] = ()
     purposes: dict[str, str] = field(default_factory=dict)
+    titled: int = 0
+    daily_limit: bool = False
 
     @property
     def bill_numbers(self) -> tuple[str, ...]:
-        return tuple(self.purposes)
+        return tuple(str(row["BILL_NO"]) for row in self.rows)
 
     def account(self) -> dict[str, Any]:
         return {
             "committees": list(self.committees),
             "considered": self.considered,
             "unread": self.unread,
+            "titled": self.titled,
             "found": list(self.bill_numbers),
+            "daily_limit": self.daily_limit,
         }
+
+
+@dataclass(slots=True)
+class _OpenSummaries:
+    """Summaries that are still being read while the minutes are."""
+
+    committees: tuple[str, ...]
+    titled: tuple[dict[str, Any], ...]
+    rows: dict[str, dict[str, Any]]
+    source_hash: str
+    reads: list[SummaryRead]
 
 
 class LiveAssemblyServices:
@@ -229,6 +258,8 @@ class LiveAssemblyServices:
         self.pipeline = OpenAssemblyPipeline(database, fetcher)
         self.bill_summaries = bill_summaries
         self._summary_search: _SummarySearch | None = None
+        self._open_summaries: _OpenSummaries | None = None
+        self._summary_meetings: list[dict[str, Any]] = []
         self.document_client = document_client
         self.document_fetcher = document_fetcher
         self.bill_documents = BillDocumentRepository(database)
@@ -461,6 +492,32 @@ class LiveAssemblyServices:
         committee: str | None = None,
         remarks: int | None = None,
     ) -> dict[str, Any]:
+        try:
+            return self._explore_issue(
+                query,
+                limit,
+                date_from=date_from,
+                date_to=date_to,
+                minutes_offset=minutes_offset,
+                assembly_term=assembly_term,
+                committee=committee,
+                remarks=remarks,
+            )
+        finally:
+            self._stop_summaries()
+
+    def _explore_issue(
+        self,
+        query: str,
+        limit: int,
+        *,
+        date_from: str | None,
+        date_to: str | None,
+        minutes_offset: int,
+        assembly_term: int | None,
+        committee: str | None,
+        remarks: int | None,
+    ) -> dict[str, Any]:
         asked = query
         query, asks_audit, audit_years = split_audit_question(query)
         measure_hint = resolve_measure_alias(query)
@@ -578,10 +635,11 @@ class LiveAssemblyServices:
         # A broad issue overview must not serially discover and download every
         # selected bill's review PDFs. The bill metadata and official URL remain
         # available here; get_bill_status performs lossless targeted hydration.
+        self._finish_summaries(query)
         found_by_summary = self._summary_search
         if found_by_summary is not None and found_by_summary.rows:
             result["bills"] = [
-                {**bill, "purpose": found_by_summary.purposes[str(bill["bill_no"])]}
+                {**bill, "purpose": found_by_summary.purposes.get(str(bill["bill_no"]))}
                 for bill in self.local.bills_by_number(found_by_summary.bill_numbers[:limit])
             ]
         result["bills"] = _bounded_bill_payloads(
@@ -595,6 +653,10 @@ class LiveAssemblyServices:
         result["cache_database"] = str(self.database.path)
         if found_by_summary is not None:
             self.last_refresh["bill_summaries"] = found_by_summary.account()
+            if decisions := self._decisions_on_merged_bills(
+                found_by_summary.rows, self._summary_meetings, assembly_term=term
+            ):
+                result["merged_decisions"] = decisions
         result["live_refresh"] = self.last_refresh
         pagination = _research_pagination(self.last_refresh)
         result["research_pagination"] = pagination
@@ -1098,6 +1160,7 @@ class LiveAssemblyServices:
             date_to=date_to,
         )
         self._summary_search = None
+        self._summary_meetings = []
         if measure_hint is None and filters.get("audit_years") is None:
             self._summary_search = self._search_summaries(
                 query,
@@ -1338,7 +1401,8 @@ class LiveAssemblyServices:
     ) -> _SummarySearch | None:
         """Find the bills on a subject that no bill title names, or None if that is not needed.
 
-        비대면진료 is regulated by bills that are all called "의료법 일부개정법률안".
+        비대면진료 is regulated by bills that are all called "의료법 일부개정법률안". Where a
+        title or two name the subject there may be more such bills, but they are not waited for.
         """
 
         concepts = subject_concepts(query)
@@ -1347,21 +1411,21 @@ class LiveAssemblyServices:
             or not concepts
             or self.last_law_names
             or extract_bill_numbers(query)
-            or any(
-                name in _letters(str(row.get("BILL_NAME") or ""))
-                for row in titled
-                for name in concepts[0]
-            )
         ):
             return None
-        committees = (committee,) if committee else committees_of_subject(query)
-        names = tuple(dict.fromkeys(name for item in committees for name in committee_names(item)))
+        named = tuple(
+            row
+            for row in titled
+            if any(name in _letters(str(row.get("BILL_NAME") or "")) for name in concepts[0])
+        )
+        if len(named) >= _FEW_TITLED_BILLS:
+            return None
+        names = self._committees_to_read(query, named, assembly_term, committee)
         if not names:
-            return _SummarySearch((), considered=0, unread=0)
-        texts: dict[str, str] = {}
+            return None if named else _SummarySearch((), considered=0, unread=0)
         rows: dict[str, dict[str, Any]] = {}
         hashes: list[str] = []
-        unread = 0
+        reads: list[SummaryRead] = []
         try:
             listed = run_all(
                 [
@@ -1375,47 +1439,124 @@ class LiveAssemblyServices:
                 ]
             )
         except (OSError, RuntimeError, ValueError):
-            return _SummarySearch(names, considered=0, unread=0)
+            return _SummarySearch(names, considered=0, unread=0, titled=len(named))
         for name, (found, source_hashes) in zip(names, listed, strict=True):
             found = _filter_bills_by_proposal_scope(found, _proposal_date_scope(query))
             found = _filter_bills_by_temporal_scope(found, date_from=date_from, date_to=date_to)
             by_number = {str(row["BILL_NO"]): row for row in found if row.get("BILL_NO")}
             if not by_number:
                 continue
-            reading = self.bill_summaries.read(
-                self.client,
-                assembly_term=assembly_term,
-                committee=name,
-                # A bill the committee has decided on was debated there; many others were not.
-                bill_numbers=sorted(
-                    by_number,
-                    key=lambda number: (bool(by_number[number].get("CMT_PROC_DT")), number),
-                    reverse=True,
-                ),
-                seconds=_SUMMARY_SECONDS / len(names),
-            )
             rows |= by_number
-            texts |= reading.texts
             hashes += source_hashes
-            unread += len(reading.unread)
+            reads.append(
+                self.bill_summaries.begin(
+                    self.client,
+                    assembly_term=assembly_term,
+                    committee=name,
+                    # A bill the committee has decided on was debated there; many others were not.
+                    bill_numbers=sorted(
+                        by_number,
+                        key=lambda number: (bool(by_number[number].get("CMT_PROC_DT")), number),
+                        reverse=True,
+                    ),
+                    seconds=_SUMMARY_BACKGROUND_SECONDS,
+                    most=_NEW_SUMMARIES_PER_QUESTION // len(names),
+                )
+            )
+        self._open_summaries = _OpenSummaries(
+            committees=names,
+            titled=named,
+            rows=rows,
+            source_hash=hashlib.sha256("".join(hashes).encode()).hexdigest(),
+            reads=reads,
+        )
+        wait_until = time.perf_counter() + (0.0 if named else _SUMMARY_SECONDS)
+        return self._bills_by_summary(
+            query,
+            self._open_summaries,
+            [read.so_far(max(0.0, wait_until - time.perf_counter())) for read in reads],
+        )
+
+    def _committees_to_read(
+        self,
+        query: str,
+        titled: Sequence[dict[str, Any]],
+        assembly_term: int,
+        committee: str | None,
+    ) -> tuple[str, ...]:
+        """Return the official names of the committees whose bills may be on the subject.
+
+        The bills that name the subject say who is in charge, then its words do. When neither
+        does, the summaries that earlier questions have read may show where the subject is.
+        """
+
+        committees: tuple[str, ...] = (committee,) if committee else ()
+        if not committees:
+            in_charge = committees_of_bills(
+                {"committee": _value(row, "COMMITTEE", "COMMITTEE_NM")} for row in titled
+            )
+            committees = in_charge or committees_of_subject(query)
+        if not committees and self.bill_summaries is not None:
+            every_name = tuple(
+                name for committee in STANDING_COMMITTEES for name in committee_names(committee)
+            )
+            found = {
+                name: len(bills_on_subject(texts, query))
+                for name, texts in self.bill_summaries.kept(assembly_term, every_name).items()
+            }
+            best = sorted((name for name in found if found[name]), key=lambda name: -found[name])
+            committees = tuple(best[:_MAX_SUMMARY_COMMITTEES])
+        return tuple(dict.fromkeys(name for item in committees for name in committee_names(item)))
+
+    def _bills_by_summary(
+        self, query: str, summaries: _OpenSummaries, readings: Sequence[SummaryReading]
+    ) -> _SummarySearch:
+        """Choose the bills on the subject from what has been read, and store them."""
+
+        texts = {number: text for item in readings for number, text in item.texts.items()}
         mentions = bills_on_subject(texts, query)
-        chosen = sorted(mentions, key=lambda number: (mentions[number], number), reverse=True)
-        if chosen:
+        titled = {str(row["BILL_NO"]): row for row in summaries.titled}
+        by_summary = sorted(
+            mentions.keys() - titled.keys(),
+            key=lambda number: (mentions[number], number),
+            reverse=True,
+        )
+        chosen = {**titled, **{number: summaries.rows[number] for number in by_summary}}
+        if by_summary:
             ingest_bill_rows(
                 self.database,
-                [rows[number] for number in chosen],
-                source_hash=hashlib.sha256("".join(hashes).encode()).hexdigest(),
+                [summaries.rows[number] for number in by_summary],
+                source_hash=summaries.source_hash,
             )
-            self._latest_bill_inventory = [
-                _bill_inventory_entry(rows[number]) for number in chosen
-            ]
+            self._latest_bill_inventory = [_bill_inventory_entry(row) for row in chosen.values()]
         return _SummarySearch(
-            names,
-            considered=len(rows),
-            unread=unread,
-            rows=tuple(rows[number] for number in chosen),
-            purposes={number: purpose_of(texts[number], query) for number in chosen},
+            summaries.committees,
+            considered=len(summaries.rows),
+            unread=sum(len(item.unread) for item in readings),
+            rows=tuple(chosen.values()) if by_summary else (),
+            purposes={
+                number: purpose_of(texts[number], query) for number in chosen if texts.get(number)
+            },
+            titled=len(titled),
+            daily_limit=any(item.daily_limit for item in readings),
         )
+
+    def _finish_summaries(self, query: str) -> None:
+        """Take in the bills whose summary was read while the minutes were."""
+
+        summaries, self._open_summaries = self._open_summaries, None
+        if summaries is None:
+            return
+        self._summary_search = self._bills_by_summary(
+            query, summaries, [read.close() for read in summaries.reads]
+        )
+
+    def _stop_summaries(self) -> None:
+        """Leave no reading behind when a question fails."""
+
+        summaries, self._open_summaries = self._open_summaries, None
+        for read in summaries.reads if summaries is not None else ():
+            read.close()
 
     def _fetch_summary_bill_meetings(
         self,
@@ -1455,7 +1596,35 @@ class LiveAssemblyServices:
             scope["mode"] = "agenda_of_bills_by_summary"
             scope["candidate_basis"] = "agenda_title_topic"
             scope["agenda_terms"] = list(search.bill_numbers)
+            self._summary_meetings = kept
         return kept, api_calls, months
+
+    def _decisions_on_merged_bills(
+        self,
+        bills: Iterable[dict[str, Any]],
+        meetings: Iterable[dict[str, Any]],
+        *,
+        assembly_term: int,
+    ) -> list[dict[str, Any]]:
+        """Say what became of *bills* that a committee merged into its own version (대안).
+
+        That version carries a new number, so the bills themselves only say "대안반영폐기".
+        """
+
+        merged = merged_versions(bills, meetings)
+        numbers = sorted(merged, key=lambda number: -len(merged[number]))[:_MERGED_BILL_LIMIT]
+        fetch = partial(self._fetch_bill_status, assembly_term=assembly_term)
+        try:
+            found = run_all([partial(fetch, number) for number in numbers])
+        except (OSError, RuntimeError, ValueError):
+            return []  # The answer stands without it; the status of each bill is listed.
+        decisions = [
+            decision
+            for number, status in zip(numbers, found, strict=True)
+            if status is not None
+            for decision in _merged_bill_decisions(status[0], number, merged[number])
+        ]
+        return sorted(decisions, key=lambda item: str(item["date"]))
 
     def _fetch_bill_by_number(
         self, bill_no: str, *, assembly_term: int, deadline_at: float | None
@@ -2166,7 +2335,15 @@ class LiveAssemblyServices:
             )
             window = ordered_candidates[candidate_offset : candidate_offset + targeted_limit]
         else:
-            window = candidates[candidate_offset : candidate_offset + self.max_minutes_per_request]
+            if scope.get("mode") == "agenda_of_bills_by_summary":
+                # The best meetings are all subcommittees. The committee debated the bills too.
+                effective_minutes_limit += 1
+                candidates = _stage_balanced_meeting_rows(
+                    candidates,
+                    requested_stage_names or ("subcommittee", "standing_committee"),
+                    limit=len(candidates),
+                )
+            window = candidates[candidate_offset : candidate_offset + effective_minutes_limit]
         self.last_refresh = {
             "meeting_api_calls": api_calls,
             "meeting_candidates": len(candidates),
@@ -3909,6 +4086,34 @@ def _bounded_inventory_page(items: list[dict[str, Any]], *, limit: int) -> dict[
         "selection": "ranked_prefix",
         "items": returned,
     }
+
+
+def _merged_bill_decisions(
+    status: Mapping[str, Any], number: str, merged: Sequence[str]
+) -> list[dict[str, Any]]:
+    """Return the dated decisions on a committee's own version of the bills in *merged*."""
+
+    title = re.sub(r"\([^()]*위원장\)$", "", str(status.get("BILL_NM") or "")).strip()
+    committee = str(status.get("COMMITTEE_NM") or "소관 위원회")
+    replaced = merged[0] + (f" 등 {len(merged)}건" if len(merged) > 1 else "")
+    votes = [
+        f"{word} {count}"
+        for word, name in (("찬성", "YES_TCNT"), ("반대", "NO_TCNT"), ("기권", "BLANK_TCNT"))
+        if (count := status.get(name)) is not None
+    ]
+    result = str(status.get("PROC_RESULT_CD") or "")
+    steps = (
+        (
+            status.get("COMMITTEE_PROC_DT"),
+            f"{committee} 의결: {title} ({replaced} 반영)",
+        ),
+        (
+            status.get("RGS_PROC_DT") if result else None,
+            f"본회의 {result}: {title}" + (f" ({', '.join(votes)})" if votes else ""),
+        ),
+        (status.get("ANNOUNCE_DT"), f"공포: {title}"),
+    )
+    return [{"date": date, "bill_no": number, "event": event} for date, event in steps if date]
 
 
 def _bill_inventory_entry(row: dict[str, Any]) -> dict[str, Any]:

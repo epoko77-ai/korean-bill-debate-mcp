@@ -246,3 +246,9 @@ def test_search_list_and_complete_text_cover_audits_too(tmp_path: Any) -> None:
     speech = fresh.get(str(found[0]["speech_id"]))
     assert speech is not None
     assert "비대면진료" in speech["text"]
+
+
+def test_a_request_does_not_name_a_committee_by_accident() -> None:
+    # "주세" would be 주류세, and it stands in every polite request.
+    assert committees_of_subject("그 법안을 정리해 주세요") == ()
+    assert committees_of_subject("주택임대차 보호") == ("법제사법위원회",)
