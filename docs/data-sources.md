@@ -43,7 +43,19 @@ bill, document, or page is present thereafter.
 | Committee minutes metadata | 2+ | This source may also carry records classified as subcommittee meetings. |
 | Bill discovery and processing status | 10+ | Bill candidates and live status are separate official datasets; status is fetched by exact bill number. |
 | Dedicated subcommittee list | 16+ | A zero-row result here does not prove that no subcommittee discussion occurred; the committee source must also be checked. |
+| Audit (국정감사) and investigation (국정조사) lists | 22 checked | One request per term. A row names the committee and the date but no agenda, so whether a subject came up is only known from the minutes. The committee source does not list audits. |
+| Hearing (청문회) list | 22 checked | Used by `list_meetings`. Most hearings are in the committee source as well, so exhaustive research does not count them twice. |
 | Committee expert review reports | Dynamic per bill | Each relevant bill's official detail page is checked for currently published report links; there is no assumed term-wide inventory. |
+
+Which audits are read depends on the tool. `explore_issue` reads up to 9 for an ordinary question and
+up to 12 when the question asks about audits; `research_pagination` continues with the rest.
+Exhaustive research reads all audits of at most two committees: those that handle at least a fifth
+of the selected bills.
+
+The server does not use the search pages of the minutes and bill-information sites and does not
+collect them in bulk, because both ask crawlers to stay away. It downloads the documents that official
+metadata links for the question at hand. A remark under an unrelated agenda title can therefore be
+missed. Answers say so.
 
 These observations must not be restated as a complete historical full-text corpus. The service does
 not bundle one, and it does not claim that every historical PDF has been built, deployed, parsed,

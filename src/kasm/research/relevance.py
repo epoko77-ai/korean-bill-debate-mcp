@@ -94,6 +94,7 @@ _GENERIC_TERMS: Final = frozenset(
         "전수",
         "전부",
         "모두",
+        "모든",
         "빠짐없이",
         "의원",
         "대표",

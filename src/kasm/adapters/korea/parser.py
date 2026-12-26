@@ -6,13 +6,15 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from kasm.core.relations import AGENCY_ROLES
+
 from .joint_agenda import JointAgenda
 from .normalizer import normalize_name, normalize_organization, normalize_role, normalize_text
 
 # Increment whenever attribution-affecting parsing rules change.  Cache reuse
 # is keyed by this value; keeping v5 after the role-layout fixes caused hosted
 # requests to reuse stale speakers and miss otherwise recoverable turns.
-PARSER_VERSION = "korea-rules-v10"
+PARSER_VERSION = "korea-rules-v11"
 
 # Real transcripts most commonly use ○ or ◯, with optional spaces and a colon.
 _BULLET_MARKER = re.compile(
@@ -39,16 +41,22 @@ _PROCEEDING = re.compile(
 # Attendance, voting rolls and reports are printed after the closing note. They stand below
 # the last remark on the page, but nobody said them.
 _ATTENDANCE_LIST = re.compile(
-    r"(?m)^[ \t]*[○◯●][ \t]*출[ \t]*석[ \t]*[위의][ \t]*원[ \t]*(?:[（(]|$)"
+    r"(?m)^[ \t]*[○◯●][ \t]*출[ \t]*석[ \t]*(?:감사|조사)?[위의][ \t]*원[ \t]*(?:[（(]|$)"
 )
+# An audit does not adjourn: "(21시02분 감사종료)".
 _CLOSING_NOTE = re.compile(
-    r"(?m)^[ \t]*[（(][^()（）\n]{0,40}(?:산[ \t]*회|폐[ \t]*회)[ \t]*[)）][ \t]*$"
+    r"(?m)^[ \t]*[（(][^()（）\n]{0,40}"
+    r"(?:산[ \t]*회|폐[ \t]*회|(?:감사|조사)[ \t]*종료)[ \t]*[)）][ \t]*$"
 )
 
 # "◯출석 증인" is followed by "조규홍(보건복지부장관)", and "◯정부 측 및 기타 참석자" by an
 # organization line and then "장관 정은경" lines.
 _ATTENDANCE_HEADING = re.compile(r"(?m)^[ \t]*[○◯●][ \t]*(?P<heading>[^\n]{2,40})$")
 _INVITED = frozenset({"증인", "참고인", "진술인", "공술인"})
+# An official in the attendance list can have the same name as a member.
+_MEMBER_ROLES = frozenset(
+    {"위원", "의원", "위원장", "소위원장", "위원장대리", "간사", "의장", "부의장"}
+)
 _INVITED_PERSON = re.compile(r"^(?P<name>[가-힣]{2,4})\s*[（(](?P<office>[^()（）]{2,60})[)）]$")
 _OFFICIAL_PERSON = re.compile(r"^(?P<post>\S(?:.{0,30}\S)?)\s+(?P<name>[가-힣]{2,4})$")
 _ORGANIZATION_LINE = re.compile(r"^[가-힣A-Za-z0-9·]{2,30}$")
@@ -92,6 +100,14 @@ _ROLE_SUFFIXES = (
     "심의관",
 )
 _ROLE_PATTERN = "|".join(sorted(_ROLE_SUFFIXES, key=len, reverse=True))
+# Public agencies, nominees and acting heads, always printed as "office name". These words
+# are too common to be cut out of a label that has lost its space, as the roles above are.
+_ACTING = "(?:직무대행|직무대리|권한대행)"
+_AGENCY_PATTERN = "|".join(sorted(AGENCY_ROLES, key=len, reverse=True))
+_OFFICE_ROLE = rf"(?:(?:{_AGENCY_PATTERN}){_ACTING}?|(?:{_ROLE_PATTERN}){_ACTING})"
+_OFFICE_LABEL = re.compile(
+    rf"^(?P<org>\S{{0,40}}?)(?P<role>{_OFFICE_ROLE})\s+(?P<name>[가-힣]{{2,4}})$"
+)
 _ROLE_FIRST = re.compile(rf"^(?P<role>{_ROLE_PATTERN})\s*(?P<name>[가-힣·]{{2,12}})$")
 _NAME_FIRST = re.compile(rf"^(?P<name>[가-힣·]{{2,12}})\s*(?P<role>{_ROLE_PATTERN})$")
 # A few members are recorded under their Chinese-character name (柳榮夏 위원).
@@ -100,7 +116,7 @@ _HANJA_NAME_FIRST = re.compile(rf"^(?P<name>{_HANJA_NAME})\s*(?P<role>위원|의
 # Older minutes put one space, not two, between the speaker and the speech. The label
 # must then be a complete "role name" or "name 위원" to be told apart from the speech.
 _SINGLE_SPACE_MARKER = re.compile(
-    rf"(?m)^[ \t]*[○◯●][ \t]*(?P<label>[^\s:：]{{0,40}}?(?:{_ROLE_PATTERN})[ \t]+"
+    rf"(?m)^[ \t]*[○◯●][ \t]*(?P<label>[^\s:：]{{0,40}}?(?:{_OFFICE_ROLE}|{_ROLE_PATTERN})[ \t]+"
     rf"(?P<named>[가-힣]{{2,4}})|(?P<member>[가-힣]{{2,4}}|{_HANJA_NAME})[ \t]+(?:위원|의원))"
     r"(?:[ \t]+|$)(?P<inline>[^\n]*)"
 )
@@ -164,6 +180,7 @@ _INLINE_NON_NAMES = frozenset(
 )
 _KOREAN_SURNAME_INITIALS = frozenset(
     "김이박최정강조윤장임한오서신권황안송전홍유고문양손배백허남심노하곽성차주우구민진지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국어은편용예봉사부가복태목형피두감동호빈범좌견인라갈"
+    "나류승온화"
 )
 # Words that open a heading such as "전문 위원" or "출석 위원" where a name would stand.
 _HEADING_WORDS = frozenset({"전문", "출석", "참석", "소속", "해당", "선임", "위원", "의원"})
@@ -218,7 +235,15 @@ class ParseResult:
 def split_speaker_label(label: str) -> tuple[str, str | None, str | None]:
     """Extract (name, role, organization), conservatively and deterministically."""
 
-    label = normalize_text(label).strip("()（）")
+    label = normalize_text(label)
+    office = _OFFICE_LABEL.match(label)
+    if office is not None and _is_personal_name(office["name"]):
+        return (
+            normalize_name(office["name"]),
+            normalize_role(office["role"]),
+            normalize_organization(office["org"]),
+        )
+    label = label.strip("()（）")
     compact_label = re.sub(r"\s+", "", label)
     if compact_label in _STRUCTURAL_LABELS or compact_label in _ROLE_SUFFIXES:
         return "", None, None
@@ -371,7 +396,7 @@ class KoreaTranscriptParser:
                     body,
                     count=1,
                 )
-            if organization is None and role is not None:
+            if organization is None and role is not None and role not in _MEMBER_ROLES:
                 if role in _INVITED:
                     organization = invited.get(name)
                 elif (office := officials.get(name)) is not None and role in office[1]:

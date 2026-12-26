@@ -1465,7 +1465,7 @@ def test_warm_targeted_repeat_reuses_current_parser_rows(tmp_path) -> None:
     database.connection.commit()
     reparsed = service.explore_issue(INCIDENT_QUERY, limit=20)
 
-    assert PARSER_VERSION == "korea-rules-v10"
+    assert PARSER_VERSION == "korea-rules-v11"
     assert sync_count == 6
     assert reparsed["live_refresh"]["minutes_cache_reused"] == 0
     assert reparsed["live_refresh"]["minutes_ingested"] == 3

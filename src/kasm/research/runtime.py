@@ -51,7 +51,7 @@ def create_hosted_research_runtime(
     if not credential_secret:
         raise RuntimeError("KBD_RESEARCH_CREDENTIAL_SECRET is required")
 
-    parser_version = os.getenv("KBD_RESEARCH_PARSER_VERSION", "pypdf-layout-v1").strip()
+    parser_version = os.getenv("KBD_RESEARCH_PARSER_VERSION", "pdfium-pages-v1").strip()
     if not parser_version:
         raise RuntimeError("KBD_RESEARCH_PARSER_VERSION must not be empty")
     index_revision = os.getenv(

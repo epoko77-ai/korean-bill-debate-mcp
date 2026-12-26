@@ -7,6 +7,7 @@ import os
 import re
 import time
 import urllib.parse
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -25,18 +26,25 @@ from kasm.adapters.korea.fetcher import FetchedMinutes, MinutesFetcher
 from kasm.adapters.korea.ingestion import meeting_from_open_assembly_row
 from kasm.adapters.korea.parser import PARSER_VERSION
 from kasm.adapters.korea.pipeline import OpenAssemblyPipeline, distinct_minutes_rows
-from kasm.adapters.korea.sources import DATASET_BY_SOURCE, MeetingSource, classify_meeting
+from kasm.adapters.korea.sources import (
+    DATASET_BY_SOURCE,
+    OVERSIGHT_SOURCES,
+    MeetingSource,
+    classify_meeting,
+)
 from kasm.app import (
     LocalServices,
     infer_bill_title_query,
     infer_issue_committee,
     is_committee_name,
     reviewed_terms,
+    subject_words,
 )
+from kasm.audits import audits_to_read, committees_of_bills, split_audit_question
 from kasm.core.concurrency import run_all, started
 from kasm.core.models import BillDocument
 from kasm.core.quality import issue_quality
-from kasm.core.relations import ANSWERING_ROLES
+from kasm.core.relations import AGENCY_ROLES, ANSWERING_ROLES, is_answering_role
 from kasm.core.remarks import RemarkKind, classify_remark
 from kasm.mcp.tools import ServiceContext, extract_bill_numbers
 from kasm.research.assembly_terms import (
@@ -134,6 +142,15 @@ _TARGETED_DEADLINE_SECONDS = 120.0
 # When the best meetings say nothing on the subject, read on within the same request.
 _FURTHER_WINDOWS = 3
 _FURTHER_READING_SECONDS = 20.0
+# Audits are long, so without being asked for they are read only when the meetings on the
+# agenda say little, a few at a time, and no longer than the answer can wait.
+_FEW_REMARKS = 4
+_ENOUGH_AUDIT_REMARKS = 6
+_AUDIT_BATCH = 3
+_AUDIT_LIMIT = 9
+_AUDIT_SECONDS = 9.0
+_ASKED_AUDIT_LIMIT = 12
+_ASKED_AUDIT_SECONDS = 15.0
 _SPEECH_ID = re.compile(
     r"(?P<meeting>kna:(?P<term>\d+):(?P<kind>[a-z]+):(?P<date>\d{4}-\d{2}-\d{2}):.+):speech-\d+"
 )
@@ -272,11 +289,48 @@ class LiveAssemblyServices:
                 date_to=date_to,
             ),
         )
+        self._store_oversight_meetings(term, months)
         return [
             row
             for row in self.local.list_meetings(**filters)
             if int(row.get("assembly_term") or term) == term
         ]
+
+    def _store_oversight_meetings(self, assembly_term: int, months: Iterable[str]) -> None:
+        """List the audits, investigations and hearings of *months*; no minutes are read."""
+
+        wanted = set(months)
+        whole_term: dict[str, str | int] = {"ERACO": f"제{assembly_term}대"}
+        found = self._fetch_meeting_rows(
+            [(source, whole_term) for source in OVERSIGHT_SOURCES], deadline_at=None
+        )
+        known = self.database.connection.execute("SELECT source_url FROM meetings")
+        listed = {str(row[0]) for row in known}
+        # Most hearings are in the committee dataset too.
+        self._store_meetings(
+            row
+            for rows in found
+            for row in rows or ()
+            if str(row.get("CONF_DT") or "")[:7] in wanted
+            and _optional_minutes_url(row) not in listed
+        )
+
+    def _store_meetings(self, rows: Iterable[dict[str, Any]]) -> None:
+        """Store what the official lists say about *rows*; a row without minutes is skipped."""
+
+        repository = MeetingRepository(self.database)
+        with transaction(self.database.connection):
+            for row in rows:
+                try:
+                    source_url = OpenAssemblyPipeline.minutes_url(row)
+                    row_hash = hashlib.sha256(repr(sorted(row.items())).encode()).hexdigest()
+                    repository.save(
+                        meeting_from_open_assembly_row(
+                            row, source_hash=row_hash, source_url=source_url
+                        )
+                    )
+                except (TypeError, ValueError):
+                    continue
 
     def list_committees(
         self, assembly_term: int | None = None, query: str | None = None
@@ -304,7 +358,12 @@ class LiveAssemblyServices:
         return self.local.list_committees(term, query)
 
     def search(self, query: str, **filters: Any) -> list[dict[str, Any]]:
+        query, asks_audit, audit_years = split_audit_question(query)
+        if asks_audit or filters.get("meeting_type") == MeetingSource.AUDIT:
+            filters["audit_years"] = audit_years
         term = self._hydrate_issue(query, filters)
+        if self.last_refresh.get("audits") is not None:
+            filters["meeting_type"] = MeetingSource.AUDIT.value
         return self.local.search(query, **{**filters, "assembly_term": term})
 
     def get(self, speech_id: str) -> dict[str, Any] | None:
@@ -335,6 +394,8 @@ class LiveAssemblyServices:
         searches: list[tuple[MeetingSource, dict[str, str | int]]]
         if parts["kind"] == MeetingSource.PLENARY:
             searches = [(MeetingSource.PLENARY, on_date)]
+        elif parts["kind"] in OVERSIGHT_SOURCES:
+            searches = [(MeetingSource(parts["kind"]), {"ERACO": f"제{parts['term']}대"})]
         else:
             searches = [
                 (MeetingSource.COMMITTEE, on_date),
@@ -363,11 +424,12 @@ class LiveAssemblyServices:
         committee: str | None = None,
         remarks: int | None = None,
     ) -> dict[str, Any]:
+        asked = query
+        query, asks_audit, audit_years = split_audit_question(query)
         measure_hint = resolve_measure_alias(query)
         targeted_deadline_at = (
             self._monotonic() + self.targeted_deadline_seconds if measure_hint is not None else None
         )
-        asked = query
         if measure_hint is None:
             query = self._with_official_law_names(
                 query,
@@ -392,6 +454,7 @@ class LiveAssemblyServices:
                 "assembly_term": assembly_term,
                 "committee": committee,
                 "targeted_deadline_at": targeted_deadline_at,
+                "audit_years": audit_years if asks_audit else None,
             },
         )
         if measure_hint is not None and measure_hint.assembly_term != term:
@@ -409,7 +472,12 @@ class LiveAssemblyServices:
                 self._now().date(),
             ).isoformat()
         evidence_query = measure_hint.evidence_query if measure_hint is not None else query
+        in_audits = self.last_refresh.get("audits") is not None
+        if in_audits:
+            # No bill passes through an audit, so there are no milestones to follow.
+            measure_hint = None
         local_options: dict[str, Any] = {
+            **({"meeting_type": MeetingSource.AUDIT.value} if in_audits else {}),
             "date_from": local_date_from,
             "date_to": local_date_to,
             "assembly_term": term,
@@ -423,6 +491,22 @@ class LiveAssemblyServices:
             local_options["committee"] = local_committee
         searched_at = time.perf_counter()
         result = self.local.explore_issue(evidence_query, local_limit, **local_options)
+        if (
+            measure_hint is None
+            and not in_audits
+            and not minutes_offset
+            and not requested_stages(query)
+            and _substantive_remarks(result) < _FEW_REMARKS
+        ):
+            result = self._with_audits(
+                result,
+                partial(self.local.explore_issue, evidence_query, local_limit, **local_options),
+                query=evidence_query,
+                assembly_term=term,
+                committee=committee,
+                date_from=local_date_from,
+                date_to=local_date_to,
+            )
         for _ in range(_FURTHER_WINDOWS):
             if (
                 measure_hint is not None
@@ -555,6 +639,138 @@ class LiveAssemblyServices:
         )
         result["quality"] = issue_quality(result)
         return result
+
+    def _with_audits(
+        self,
+        result: dict[str, Any],
+        explore: Callable[[], dict[str, Any]],
+        *,
+        query: str,
+        assembly_term: int,
+        committee: str | None,
+        date_from: str | None,
+        date_to: str | None,
+    ) -> dict[str, Any]:
+        """Read audits of the committee in charge and search again with what they add."""
+
+        started_at = time.perf_counter()
+        inferred = committee or infer_issue_committee(query)
+        committees = (inferred,) if inferred else committees_of_bills(result.get("bills") or ())
+        queue = self._audits(
+            committees, assembly_term=assembly_term, date_from=date_from, date_to=date_to
+        )
+        words = tuple(_letters(word) for word in subject_words(query))
+        for start in range(0, min(_AUDIT_LIMIT, len(queue)), _AUDIT_BATCH):
+            if start and time.perf_counter() - started_at > _AUDIT_SECONDS:
+                break
+            if self._read_audits(queue[start : start + _AUDIT_BATCH], words):
+                result = explore()
+                if _substantive_remarks(result, MeetingSource.AUDIT) >= _ENOUGH_AUDIT_REMARKS:
+                    break
+        elapsed_seconds = self.last_refresh.setdefault("elapsed_seconds", {})
+        elapsed_seconds["audits"] = round(time.perf_counter() - started_at, 1)
+        return result
+
+    def _audits(
+        self,
+        committees: tuple[str, ...],
+        *,
+        assembly_term: int,
+        years: tuple[int, ...] = (),
+        date_from: str | None,
+        date_to: str | None,
+    ) -> list[dict[str, Any]]:
+        """List the audits of *committees* in reading order, and account for them."""
+
+        account: dict[str, Any] = {
+            "committees": list(committees),
+            "years": list(years),
+            "found": 0,
+            "read": 0,
+            "failed": 0,
+        }
+        self.last_refresh["audits"] = account
+        if not committees:
+            return []
+        try:
+            (rows,) = self._fetch_meeting_rows(
+                [(MeetingSource.AUDIT, {"ERACO": f"제{assembly_term}대"})], deadline_at=None
+            )
+        except (OSError, RuntimeError, ValueError):
+            # The question can still be answered from the meetings that were read.
+            account["list_unavailable"] = True
+            return []
+        found = audits_to_read(
+            rows or (), committees, years=years, date_from=date_from, date_to=date_to
+        )
+        account["found"] = len(found)
+        return found
+
+    def _read_audits(self, batch: list[dict[str, Any]], words: tuple[str, ...]) -> int:
+        """Read a few audits and store those that mention the subject; return how many did.
+
+        An audit holds one or two thousand turns, nearly all of them on something else.
+        """
+
+        account = self.last_refresh["audits"]
+        stored = {
+            str(item["official_url"])
+            for item in _meeting_inventory(self.database, batch)
+            if item.get("current_parser_complete") is True
+        }
+        mentioning = 0
+        with started([partial(self.pipeline.fetch, row) for row in batch]) as downloads:
+            for row, download in zip(batch, downloads, strict=True):
+                try:
+                    fetched = download.result()
+                    said = _letters(fetched.text)
+                    if any(word in said for word in words):
+                        mentioning += 1
+                        if fetched.source_url not in stored:
+                            self.pipeline.store(row, fetched)
+                except (OSError, RuntimeError, ValueError):
+                    account["failed"] += 1
+                    continue
+                account["read"] += 1
+        return mentioning
+
+    def _refresh_audits(
+        self,
+        committee: str,
+        *,
+        years: tuple[int, ...],
+        assembly_term: int,
+        candidate_offset: int,
+        date_from: str | None,
+        date_to: str | None,
+    ) -> None:
+        """Make the audits of one committee the meetings of this search."""
+
+        started_at = time.perf_counter()
+        self.last_refresh = {
+            "meeting_api_calls": 1,
+            "targeted_measure": False,
+            "temporal_scope": {"mode": "audits", "candidate_basis": "audits_of_committee"},
+            "candidate_offset": candidate_offset,
+        }
+        candidates = self._audits(
+            (committee,),
+            assembly_term=assembly_term,
+            years=years,
+            date_from=date_from,
+            date_to=date_to,
+        )
+        account = self.last_refresh["audits"]
+        self.last_refresh["meeting_candidates"] = len(candidates)
+        self._reading = _MinutesReading(candidates=candidates, offset=candidate_offset)
+        for start in range(candidate_offset, candidate_offset + _ASKED_AUDIT_LIMIT, _AUDIT_BATCH):
+            window = candidates[start : start + _AUDIT_BATCH]
+            spent = time.perf_counter() - started_at
+            if start > candidate_offset and (not window or spent > _ASKED_AUDIT_SECONDS):
+                break
+            self._read_minutes(self._reading, window, deadline_at=None)
+        account["failed"] = self._reading.failures
+        account["read"] = self._reading.attempted - self._reading.failures
 
     def _replace_with_attributed_measure_evidence(
         self,
@@ -833,6 +1049,22 @@ class LiveAssemblyServices:
             date_to=date_to,
         )
         bill_search_seconds = round(time.perf_counter() - started_at, 1)
+        bill_committees = Counter(
+            value for bill in bills if (value := _value(bill, "COMMITTEE", "COMMITTEE_NM"))
+        )
+        if (audit_years := filters.get("audit_years")) is not None:
+            audited = committee or next((name for name, _n in bill_committees.most_common(1)), None)
+            if audited is not None:
+                self._refresh_audits(
+                    audited,
+                    years=audit_years,
+                    assembly_term=term,
+                    candidate_offset=max(0, int(filters.get("minutes_offset") or 0)),
+                    date_from=date_from,
+                    date_to=date_to,
+                )
+                self.last_refresh["elapsed_seconds"]["bill_search"] = bill_search_seconds
+                return term
         months = self._months_for_query(query, date_from, date_to, assembly_term=term)
         requested_months = _requested_months(query, date_from, date_to)
         if measure_hint is not None and not requested_months:
@@ -861,9 +1093,6 @@ class LiveAssemblyServices:
             date_from = proposal_scope[0].isoformat()
             date_to = effective_end.isoformat()
         explicit_temporal_scope = bool(requested_months)
-        bill_committees = {
-            value for bill in bills if (value := _value(bill, "COMMITTEE", "COMMITTEE_NM"))
-        }
         if committee is None and len(bill_committees) == 1:
             committee = next(iter(bill_committees))
         if not explicit_temporal_scope and measure_hint is None:
@@ -1681,19 +1910,7 @@ class LiveAssemblyServices:
             ),
             reverse=True,
         )
-        meeting_repository = MeetingRepository(self.database)
-        with transaction(self.database.connection):
-            for row in candidates:
-                try:
-                    source_url = OpenAssemblyPipeline.minutes_url(row)
-                    row_hash = hashlib.sha256(repr(sorted(row.items())).encode()).hexdigest()
-                    meeting_repository.save(
-                        meeting_from_open_assembly_row(
-                            row, source_hash=row_hash, source_url=source_url
-                        )
-                    )
-                except (TypeError, ValueError):
-                    continue
+        self._store_meetings(candidates)
         self._latest_meeting_inventory = _meeting_inventory(self.database, candidates)
         candidates_at = time.perf_counter()
         elapsed_seconds = {"meeting_search": round(candidates_at - started_at, 1)}
@@ -2902,9 +3119,8 @@ def _measure_discussion_segment_rows(
             end = last
             if last + 1 < len(ordered):
                 next_role = str(ordered[last + 1].get("speaker_role") or "")
-                if any(
-                    role in next_role
-                    for role in ANSWERING_ROLES
+                if is_answering_role(next_role) or any(
+                    role in next_role for role in ANSWERING_ROLES - AGENCY_ROLES
                 ):
                     end += 1
             for position in range(first, end + 1):
@@ -3054,6 +3270,23 @@ def _bound_measure_threads(
         )
         bounded.append(thread)
     return bounded
+
+
+def _letters(text: str) -> str:
+    """Drop spacing: the minutes break lines inside words."""
+
+    return re.sub(r"\s+", "", text)
+
+
+def _substantive_remarks(result: dict[str, Any], source: MeetingSource | None = None) -> int:
+    """Count the remarks that argue something, of all meetings or of one kind of meeting."""
+
+    return sum(
+        classify_remark(str(item.get("text") or ""), item.get("speaker_role"))
+        is RemarkKind.SUBSTANTIVE
+        for item in result.get("speeches") or ()
+        if source is None or item.get("meeting_type") == source.value
+    )
 
 
 def _meeting_id_of(row: dict[str, Any]) -> str | None:

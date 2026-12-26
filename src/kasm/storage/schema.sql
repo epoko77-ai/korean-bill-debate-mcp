@@ -73,6 +73,9 @@ CREATE TABLE IF NOT EXISTS speeches (
 CREATE INDEX IF NOT EXISTS idx_speeches_speaker ON speeches (speaker_id);
 CREATE INDEX IF NOT EXISTS idx_speeches_filters
     ON speeches (speaker_name, speaker_role, organization);
+-- Speeches refer to their neighbours. Without these, storing one speech scans all of them.
+CREATE INDEX IF NOT EXISTS idx_speeches_previous ON speeches (previous_speech_id);
+CREATE INDEX IF NOT EXISTS idx_speeches_next ON speeches (next_speech_id);
 
 CREATE TABLE IF NOT EXISTS bills (
     id TEXT PRIMARY KEY,

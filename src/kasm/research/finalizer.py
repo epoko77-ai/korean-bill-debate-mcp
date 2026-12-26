@@ -19,13 +19,14 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 
-from kasm.adapters.korea.bills import bill_from_open_assembly_row
+from kasm.adapters.korea.bills import bill_from_open_assembly_row, official_stages
 from kasm.adapters.korea.ingestion import (
     agendas_from_row,
     meeting_from_open_assembly_row,
 )
 from kasm.adapters.korea.normalizer import normalize_text
 from kasm.adapters.korea.pipeline import OpenAssemblyPipeline
+from kasm.adapters.korea.sources import MeetingSource
 from kasm.core.models import Agenda, Bill, Meeting, Speech, SpeechRelation
 
 from .contracts import CoverageLedger, EvidenceCoverage, EvidenceType
@@ -579,7 +580,8 @@ def _evidence_records(
             )
         )
         status_rows = statuses[bill.bill_no]
-        if status_rows or _contains_status(row):
+        stages = official_stages(row)
+        if status_rows or stages or _contains_status(row):
             records.append(
                 _record(
                     identifier=f"evidence:bill-status:{bill.bill_no}",
@@ -594,6 +596,7 @@ def _evidence_records(
                             "bill_no": bill.bill_no,
                             "current_status": bill.status,
                             **({"progress": bill.progress} if bill.progress else {}),
+                            **({"stages": stages} if stages else {}),
                             "official_status_rows": status_rows,
                         }
                     ),
@@ -632,6 +635,7 @@ def _evidence_records(
             )
         )
 
+    audit_pages = _audit_pages_on_subject(prepared)
     for work_id, item, document in prepared.document_items:
         document_evidence = document_evidence_by_url_hash.get(
             (document.official_url, document.source_hash)
@@ -661,7 +665,10 @@ def _evidence_records(
             evidence_type = EvidenceType.SPEECH_CONTEXT
         else:
             continue
+        audit_id = next((item for item in related_meeting_ids if item in audit_pages), None)
         for segment_number, segment in enumerate(document.segments, start=1):
+            if audit_id is not None and segment.locator not in audit_pages[audit_id]:
+                continue
             text = segment.text if segment.text.strip() else _canonical_json({"text": ""})
             citation_url = _document_citation_url(
                 document,
@@ -957,8 +964,11 @@ def _coverage(
 
     agenda_count = len(prepared.agendas)
     bill_count = len(prepared.bills)
+    bill_rows = dict(prepared.bill_rows)
     status_matched = sum(
-        bool(rows) or _contains_status(dict(prepared.bill_rows)[number])
+        bool(rows)
+        or _contains_status(bill_rows[number])
+        or official_stages(bill_rows[number]) is not None
         for number, rows in prepared.status_rows
     )
     government_count = record_counts[EvidenceType.GOVERNMENT_RESPONSES]
@@ -1251,6 +1261,26 @@ def _looks_like_government_response(speech: Speech) -> bool:
 def _normalized_title(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", normalize_text(value)).casefold()
     return _AGENDA_PREFIX.sub("", normalized).strip()
+
+
+def _audit_pages_on_subject(prepared: _Prepared) -> dict[str, set[str]]:
+    """Return, for each audit, the pages with a remark on the subject.
+
+    Audits are selected by committee, so all of their other pages are on something else.
+    """
+
+    pages: dict[str, set[str]] = {
+        meeting.id: set()
+        for meeting in prepared.meetings
+        if meeting.meeting_type == MeetingSource.AUDIT
+    }
+    for evidence in prepared.speeches:
+        if evidence.speech.meeting_id in pages:
+            pages[evidence.speech.meeting_id].update(
+                part.partition(":")[0]
+                for part in (evidence.speech.source_locator or "").split("|")
+            )
+    return pages
 
 
 def _contains_status(row: Mapping[str, Any]) -> bool:

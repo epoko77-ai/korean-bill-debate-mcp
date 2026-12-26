@@ -2,8 +2,25 @@
 
 ## [Unreleased]
 
+### Added
+
+- Audits (국정감사), investigations and hearings are read. They are published in datasets of their own
+  that the server never opened: the 22nd Assembly alone has 454 audit minutes. `explore_issue` reads
+  the audits of the committee in charge when the agenda search leaves fewer than four remarks, or
+  first when the question says "국정감사에서". `search_speeches`, `list_meetings` and `get_speech`
+  cover them too. An answer says how many audits were found and read. Exhaustive research reads every
+  audit of the committees that handle the selected bills, or of the committee named in the question,
+  and keeps the turns on the subject with the question or answer next to them.
+- `coverage.levels` tells what is complete in an exhaustive result that is "partial" as a whole: the
+  official lists, the selected documents, and the documents whose title names something else.
+
 ### Changed
 
+- Exhaustive research reads PDFs with PDFium and parses the complete minutes at once, as the quick
+  answers do. A 61-page sitting takes 0.3 seconds instead of 5.5. Quotations keep their spaces, the
+  running title of a page is no longer part of a remark, the attendance list is no longer part of
+  the last one, a witness has their office, and a speech has the same ID in both kinds of answer.
+  Page locators stay exact. The default `KBD_RESEARCH_PARSER_VERSION` is now `pdfium-pages-v1`.
 - `get_research_status` and `get_research_page` no longer repeat every gap string of the coverage
   ledger. A finished run over eight committee sittings answered each status poll and each evidence
   page with 2.8 million characters; the same status is now about 9,000. `coverage.gap_summary` lists
@@ -63,6 +80,21 @@
 
 ### Fixed
 
+- The core of an exhaustive result quotes what was said on the subject. It took the earliest record
+  of each kind, which for speeches is the chair opening a sitting. At most two remarks of one person
+  are quoted.
+- Exhaustive research says how far a pending bill has come ("소관위 회부(…) → 소관위 상정(…) → 본회의
+  결과 없음"). All pending bills were listed as missing a status, because only processed bills are in
+  the status dataset. The bill list itself has the dates.
+- Storing minutes no longer slows down as the database grows. Two foreign keys had no index, so the
+  sixth long audit took 2.6 seconds to store and the first 0.15.
+- Heads of agencies (이사장, 사장, 원장), nominees (후보자) and acting heads (직무대행) are recognised as
+  speakers, and so is the surname 나. Their turns were stored inside the previous speaker's text. In
+  78 cached transcripts the missed turns fell from 7,582 to 27 in audits and from 662 to none in other
+  meetings. Stored minutes are parsed again once (`korea-rules-v11`).
+- A member who introduces "산업안전보건법 개정안" in a joint debate is heard on that bill. Remarks that
+  only name a law keep the joint label: most are about how it is enforced.
+- Subcommittee minutes of the dedicated list are no longer reported as having no date.
 - Exhaustive research on a broad question finishes. Merging 24,000 candidates took longer than the
   300 seconds a hosted function may run, so every attempt was cut off and the run gave up after six
   hours. Search patterns are compiled once instead of per candidate and the plan is read once per

@@ -15,6 +15,8 @@ from typing import Any
 from .remarks import RemarkKind, classify_remark
 
 _DEFAULT_STAGES = ("subcommittee", "standing_committee", "plenary")
+# These meetings oversee the government; no bill passes through them.
+_OVERSIGHT = frozenset({"audit", "investigation", "hearing"})
 _COMPLETE_STAGE_STATES = {
     "discussion_found",
     "record_found_no_member_debate",
@@ -1775,6 +1777,8 @@ def _stage_instruction(state: str, has_evidence: bool) -> str:
 
 
 def _stage_name(meeting_type: Any, title: Any = None) -> str | None:
+    if meeting_type in _OVERSIGHT:
+        return str(meeting_type)
     value = f"{meeting_type or ''} {title or ''}".casefold()
     if any(term in value for term in ("subcommittee", "소위원회", "소위")):
         return "subcommittee"

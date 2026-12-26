@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -39,6 +41,19 @@ def extract_minutes_text(
             fallback_extractor=fallback_extractor,
             timeout=timeout,
         )
+
+
+def extract_pdf_pages(content: bytes, *, timeout: float | None = None) -> tuple[str, ...]:
+    """Return the text of every page of a PDF, blank pages included, read with PDFium."""
+
+    with tempfile.TemporaryDirectory(prefix="kasm-pdf-") as folder:
+        pdf_path, pages_path = Path(folder, "source.pdf"), Path(folder, "pages.json")
+        pdf_path.write_bytes(content)
+        try:
+            _extract_in_worker("--pdfium-pages-worker", pdf_path, pages_path, timeout=timeout)
+            return tuple(json.loads(pages_path.read_text(encoding="utf-8")))
+        except _WorkerFailed:
+            return tuple(_pypdf_pages(pdf_path))
 
 
 def extract_pdf_text(
@@ -124,6 +139,14 @@ def _extract_in_worker(
 
 
 def _extract_with_pdfium(pdf_path: Path) -> str:
+    return "\n\f\n".join(page for page in _pdfium_pages(pdf_path) if page.strip())
+
+
+def _extract_pages_with_pdfium(pdf_path: Path) -> str:
+    return json.dumps(_pdfium_pages(pdf_path), ensure_ascii=False)
+
+
+def _pdfium_pages(pdf_path: Path) -> list[str]:
     import pypdfium2
 
     document = pypdfium2.PdfDocument(pdf_path)
@@ -137,7 +160,7 @@ def _extract_with_pdfium(pdf_path: Path) -> str:
         document.close()
     if pages:
         pages[0] = _title_block_first(pages[0])
-    return "\n\f\n".join(page for page in pages if page.strip())
+    return pages
 
 
 def _title_block_first(page: str) -> str:
@@ -150,22 +173,27 @@ def _title_block_first(page: str) -> str:
 
 
 def _extract_with_pypdf(pdf_path: Path) -> str:
+    return "\n\f\n".join(page for page in _pypdf_pages(pdf_path) if page.strip())
+
+
+def _pypdf_pages(pdf_path: Path) -> list[str]:
     try:
         from pypdf import PdfReader
     except ImportError as exc:  # pragma: no cover - packaging protects this path
         raise RuntimeError("pypdf is required when pdftotext is unavailable") from exc
 
     reader = PdfReader(pdf_path)
-    pages: list[str] = []
-    for page in reader.pages:
-        text = page.extract_text(extraction_mode="layout") or ""
-        if text.strip():
-            pages.append(text)
-    return "\n\f\n".join(pages)
+    if reader.is_encrypted and reader.decrypt("") == 0:
+        raise ValueError("encrypted PDF cannot be opened without a password")
+    return [page.extract_text(extraction_mode="layout") or "" for page in reader.pages]
 
 
 def _worker_main(arguments: list[str]) -> int:
-    extractors = {"--pdfium-worker": _extract_with_pdfium, "--pypdf-worker": _extract_with_pypdf}
+    extractors = {
+        "--pdfium-worker": _extract_with_pdfium,
+        "--pdfium-pages-worker": _extract_pages_with_pdfium,
+        "--pypdf-worker": _extract_with_pypdf,
+    }
     if len(arguments) != 3 or arguments[0] not in extractors:
         return 2
     pdf_path = Path(arguments[1])

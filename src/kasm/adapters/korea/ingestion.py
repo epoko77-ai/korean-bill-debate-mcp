@@ -23,7 +23,7 @@ from kasm.storage.repositories import (
 
 from .normalizer import normalize_text
 from .parser import ParseFailure, parse_transcript
-from .sources import classify_meeting
+from .sources import OVERSIGHT_LABELS, MeetingSource, classify_meeting
 
 _AGENDA_BILL = re.compile(
     r"(?m)^\s*\d+\.\s*(?P<name>[^\n]{2,100}?법률안)\s*"
@@ -92,6 +92,8 @@ def meeting_from_open_assembly_row(
     title = _first(row, "TITLE", "SB_CMIT_NM", "CMIT_NM") or (
         f"{committee_name or kind} {number or ''}".strip()
     )
+    if (label := OVERSIGHT_LABELS.get(MeetingSource(kind))) and "TITLE" not in row:
+        title = f"{meeting_date.year}년 {label} {committee_name or ''}".strip()
     return Meeting(
         id=meeting_id(term, kind, meeting_date, identifier),
         assembly_term=term,

@@ -134,3 +134,15 @@ def test_a_name_with_two_offices_is_left_open() -> None:
     ).speeches
 
     assert speeches[0].organization is None
+
+
+def test_a_member_who_introduces_one_bill_is_heard_on_that_bill() -> None:
+    labels = agendas(
+        "◯김선민    의원 의료기기법 개정안 제안설명드리겠습니다. 안전 문제가 있기 때문입니다.\n"
+        "◯김윤    위원 의료기기법 제10조를 정부가 제대로 집행하지 않고 있습니다.\n"
+        "◯김영호    의원 약사법 개정안과 아동복지법 개정안을 함께 설명드리겠습니다.\n"
+    )
+
+    assert labels[0] == "의사일정 제11항~제12항 의료기기법 일부개정법률안 2건"
+    # Naming a law, or two bills, does not say which item a remark belongs to.
+    assert labels[1] == labels[2] == "복수 의사일정 제10항~제13항 일괄 심사"

@@ -1,7 +1,8 @@
 """Deterministic core-first overview over a complete research snapshot.
 
 This module is deliberately an inventory and routing layer, not a summarizer.
-It never rewrites or drops evidence text.  Every :class:`EvidenceRecord` is
+It never rewrites or drops evidence text; it reads what was said only to put
+statements on the subject into the core.  Every :class:`EvidenceRecord` is
 represented by its exact public id in the inventory, while a small diversified
 core points callers to the first records worth opening.  Entity grouping uses
 only explicit metadata identifiers or the canonical public speech-record id;
@@ -10,6 +11,7 @@ titles and text are never used to guess relationships.
 
 from __future__ import annotations
 
+import json
 import re
 import urllib.parse
 from collections import Counter, defaultdict
@@ -18,6 +20,8 @@ from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
 from typing import Any
+
+from kasm.core.remarks import RemarkKind, classify_remark, remark_weight
 
 from .collector import MetadataKind
 from .contracts import CoverageLedger, EvidenceType
@@ -28,6 +32,7 @@ from .source_availability import (
     OfficialSourceAvailability,
     summarize_source_availability,
 )
+from .subject import subject_concepts
 
 _BILL_NUMBER = re.compile(r"\d{7}")
 _SPEECH_RECORD_PREFIX = "evidence:speech:"
@@ -45,6 +50,10 @@ _CORE_ORDER = (
     EvidenceType.GOVERNMENT_RESPONSES,
     EvidenceType.SPEECH_CONTEXT,
 )
+_STATEMENTS = frozenset(
+    {EvidenceType.SPEECHES, EvidenceType.GOVERNMENT_RESPONSES, EvidenceType.SPEECH_CONTEXT}
+)
+_MAX_PER_SPEAKER = 2
 _CORE_PRIORITY = {evidence_type: rank for rank, evidence_type in enumerate(_CORE_ORDER)}
 _CORE_REASON = {
     EvidenceType.BILLS: "bill_identity",
@@ -514,6 +523,7 @@ def build_research_overview(
     )
     core = _core(
         records,
+        tuple(name for names in subject_concepts(snapshot.contract.query) for name in names),
         snapshot.coverage,
         core_limit,
         canonical_bill_numbers=canonical_bill_numbers,
@@ -730,8 +740,46 @@ def _groups(
     return tuple(groups)
 
 
+def _said(record: EvidenceRecord) -> tuple[str, str | None]:
+    """Return what was said in a record, and the role of the person who said it."""
+
+    if record.evidence_type is EvidenceType.SPEECH_CONTEXT:
+        try:
+            turns = json.loads(record.text)
+            return " ".join(str(turns[side]["text"]) for side in ("source", "target")), None
+        except (KeyError, TypeError, ValueError):
+            return record.text, None
+    role = dict(record.metadata).get("role")
+    return record.text, str(role) if role else None
+
+
+def _weights_on_subject(
+    records: Iterable[EvidenceRecord], terms: Sequence[str]
+) -> dict[str, tuple[int, float]]:
+    """Weigh the statements that argue something about the subject; leave out the others.
+
+    The first statement of a meeting opens it. It is the earliest record and says nothing.
+    """
+
+    weights: dict[str, tuple[int, float]] = {}
+    for record in records:
+        if record.evidence_type not in _STATEMENTS:
+            continue
+        text, role = _said(record)
+        letters = "".join(text.split())
+        # The leading word of a title names the law: 채용절차 in 채용절차의 공정화에 관한 법률.
+        first = next((index for index, term in enumerate(terms) if term in letters), None)
+        if first is not None and classify_remark(text, role) is RemarkKind.SUBSTANTIVE:
+            # One mention in a remark is an aside, and in a report of ten pages a line.
+            mentions = min(3, sum(letters.count(term) for term in terms))
+            length = min(5.0, len(letters) / 2000)
+            weights[record.id] = (-first, mentions - length + remark_weight(text, role, terms))
+    return weights
+
+
 def _core(
     records: Sequence[EvidenceRecord],
+    subject_terms: Sequence[str],
     coverage: CoverageLedger,
     limit: int,
     *,
@@ -745,7 +793,14 @@ def _core(
 
     selected: list[tuple[EvidenceRecord, tuple[str, ...]]] = []
     selected_ids: set[str] = set()
+    quoted: set[str] = set()
     complete_axes = {entry.evidence_type: entry.complete for entry in coverage.entries}
+    weights = _weights_on_subject(records, subject_terms)
+
+    def strongest_first(record: EvidenceRecord) -> tuple[int, float, str, str]:
+        first, weight = weights[record.id]
+        return (-first, -weight, record.sort_key, record.id)
+
     for evidence_type in _CORE_ORDER:
         candidates = [
             record
@@ -757,10 +812,21 @@ def _core(
         ]
         if not candidates or len(selected) >= limit:
             continue
-        record = candidates[-1] if evidence_type is EvidenceType.BILL_STATUS else candidates[0]
-        selection = (
-            "latest_in_axis" if evidence_type is EvidenceType.BILL_STATUS else "earliest_in_axis"
-        )
+        on_subject = [
+            record
+            for record in candidates
+            if record.id in weights and _statement_id(record) not in quoted
+        ]
+        if on_subject:
+            record, selection = min(on_subject, key=strongest_first), "strongest_on_subject"
+        elif evidence_type is EvidenceType.BILL_STATUS:
+            record, selection = candidates[-1], "latest_in_axis"
+        elif evidence_type in _STATEMENTS and weights:
+            # Others spoke on the subject; an opening statement does not stand in for them.
+            continue
+        else:
+            record, selection = candidates[0], "earliest_in_axis"
+        quoted.add(_statement_id(record))
         selected.append(
             (
                 record,
@@ -777,11 +843,46 @@ def _core(
         )
         selected_ids.add(record.id)
 
+    # The map lists every bill, so what is left of the core goes to what was said.
+    speakers = Counter(
+        str(dict(record.metadata).get("speaker") or "")
+        for record, _reasons in selected
+        if record.evidence_type in _STATEMENTS
+    )
+    for record in sorted((item for item in records if item.id in weights), key=strongest_first):
+        speaker = str(dict(record.metadata).get("speaker") or "")
+        if (
+            len(selected) >= limit
+            or record.evidence_type is EvidenceType.SPEECH_CONTEXT
+            or _statement_id(record) in quoted
+            or speakers[speaker] >= _MAX_PER_SPEAKER
+            or not _eligible_for_core(record, canonical_bill_numbers=canonical_bill_numbers)
+        ):
+            continue
+        speakers[speaker] += 1
+        quoted.add(_statement_id(record))
+        selected_ids.add(record.id)
+        selected.append(
+            (
+                record,
+                (
+                    f"capacity_fill:{_CORE_REASON[record.evidence_type]}",
+                    "selection:strongest_on_subject",
+                    (
+                        "coverage:complete"
+                        if complete_axes.get(record.evidence_type, False)
+                        else "coverage:provisional"
+                    ),
+                ),
+            )
+        )
+
     remaining = sorted(
         (
             record
             for record in records
             if record.id not in selected_ids
+            and not (weights and record.evidence_type in _STATEMENTS)
             and _eligible_for_core(
                 record,
                 canonical_bill_numbers=canonical_bill_numbers,
@@ -821,6 +922,13 @@ def _core(
         )
         for rank, (record, reasons) in enumerate(selected, start=1)
     )
+
+
+def _statement_id(record: EvidenceRecord) -> str:
+    """Name the speech behind a record: a government answer is also stored as a speech."""
+
+    metadata = dict(record.metadata)
+    return str(metadata.get("speech_id") or record.id.removeprefix(_SPEECH_RECORD_PREFIX))
 
 
 def _entity_bindings(

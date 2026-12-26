@@ -1,31 +1,24 @@
-"""Page-aware transcript extraction for evidence-linked research.
-
-The legacy ingestion path parses one concatenated text file and therefore
-cannot prove which PDF page contains a speech.  Research results parse every
-preserved page separately, carry agenda context forward, then assign one
-continuous sequence across the complete minutes document.
-"""
+"""Page-aware transcript extraction for evidence-linked research."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
 
-from kasm.adapters.korea.normalizer import normalize_text
 from kasm.adapters.korea.parser import (
     PARSER_VERSION,
-    ParsedSpeech,
     ParseFailure,
     parse_transcript,
 )
 from kasm.core.ids import speech_id
 from kasm.core.models import Meeting, Speech, SpeechRelation
 from kasm.core.relations import infer_question_answer_relations
+from kasm.core.remarks import PAGE_HEADER
 
 from .documents import OfficialDocumentKind, ParsedOfficialDocument
 
-_AGENDA_BOUNDARY = re.compile(r"(?m)^\s*(?:제\s*)?\d+\s*[.)]\s*\S")
-_TRANSCRIPT_STITCH_VERSION = "page-stitch-v1"
+_PAGE_LOCATOR_VERSION = "whole-minutes-v1"
+_PAGE_BREAK = "\n"
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,59 +44,20 @@ def extract_transcript_evidence(
     meeting: Meeting,
     document: ParsedOfficialDocument,
 ) -> TranscriptEvidence:
-    """Parse all pages without losing text, locators, or cross-page ordering."""
+    """Parse the complete minutes once and cite the pages that each speech stands on.
+
+    Read one page at a time, the attendance list ends up in the last speech and nothing
+    says which office a witness holds. The quick answers read the minutes the same way,
+    so a speech has the same number, and therefore the same ID, in both.
+    """
 
     if document.kind is not OfficialDocumentKind.MINUTES:
         raise ValueError("transcript evidence requires an official minutes document")
     if meeting.source_url != document.official_url:
         raise ValueError("minutes document URL does not match its meeting")
 
-    parsed: list[ParsedSpeech] = []
-    failures: list[ParseFailure] = []
-    current_agenda: str | None = None
-    for segment in document.segments:
-        page = parse_transcript(segment.text, locator_prefix=segment.locator)
-        leading_end = _first_speech_start(page.speeches, segment.locator)
-        if leading_end is None:
-            leading_end = len(segment.text)
-        continuation = _continuation_text(segment.text[:leading_end])
-        stitched = bool(parsed and continuation and not _AGENDA_BOUNDARY.search(continuation))
-        if stitched:
-            parsed[-1] = _append_continuation(
-                parsed[-1],
-                continuation,
-                f"{segment.locator}:0-{leading_end}",
-                leading_end,
-            )
-        failures.extend(
-            failure
-            for failure in page.failures
-            if not (
-                stitched
-                and failure.source_locator == f"{segment.locator}:0-{leading_end}"
-                and failure.reason
-                in {"no speaker markers found", "unassigned text before first speaker"}
-            )
-        )
-        for item in page.speeches:
-            if item.agenda:
-                current_agenda = item.agenda
-            parsed.append(
-                ParsedSpeech(
-                    sequence=len(parsed) + 1,
-                    speaker_name=item.speaker_name,
-                    text=item.text,
-                    speaker_role=item.speaker_role,
-                    organization=item.organization,
-                    agenda=item.agenda or current_agenda,
-                    source_locator=item.source_locator,
-                    source_start=item.source_start,
-                    source_end=item.source_end,
-                    speech_type=item.speech_type,
-                    parser_version=item.parser_version,
-                )
-            )
-
+    pages = _Pages(document)
+    parsed = parse_transcript(pages.text)
     speeches = tuple(
         Speech(
             id=speech_id(meeting.id, item.sequence),
@@ -119,67 +73,75 @@ def extract_transcript_evidence(
                 speech_id(meeting.id, item.sequence - 1) if item.sequence > 1 else None
             ),
             next_speech_id=(
-                speech_id(meeting.id, item.sequence + 1) if item.sequence < len(parsed) else None
+                speech_id(meeting.id, item.sequence + 1)
+                if item.sequence < len(parsed.speeches)
+                else None
             ),
-            source_locator=item.source_locator,
+            source_locator=pages.locator(item.source_locator),
             source_hash=document.source_hash,
-            parser_version=(
-                f"{PARSER_VERSION}+{document.parser_version}+{_TRANSCRIPT_STITCH_VERSION}"
-            ),
+            parser_version=(f"{PARSER_VERSION}+{document.parser_version}+{_PAGE_LOCATOR_VERSION}"),
         )
-        for item in parsed
+        for item in parsed.speeches
     )
-    relations = tuple(infer_question_answer_relations(speeches))
     return TranscriptEvidence(
         meeting_id=meeting.id,
         document_url=document.official_url,
         document_source_hash=document.source_hash,
         speeches=speeches,
-        relations=relations,
-        failures=tuple(failures),
+        relations=tuple(infer_question_answer_relations(speeches)),
+        failures=tuple(
+            replace(failure, source_locator=pages.locator(failure.source_locator) or "")
+            for failure in parsed.failures
+        ),
         page_count=len(document.segments),
         source_characters=len(document.full_text),
         speech_characters=sum(len(item.text) for item in speeches),
     )
 
 
-def _first_speech_start(
-    speeches: list[ParsedSpeech],
-    page_locator: str,
-) -> int | None:
-    """Return the first marker offset encoded by the page parser."""
+class _Pages:
+    """The pages of a document as one text, and the way back to each page."""
 
-    if not speeches or speeches[0].source_locator is None:
-        return None
-    match = re.fullmatch(
-        rf"{re.escape(page_locator)}:(?P<start>\d+)-\d+",
-        speeches[0].source_locator,
-    )
-    return int(match["start"]) if match else None
+    def __init__(self, document: ParsedOfficialDocument) -> None:
+        self._starts: list[int] = []
+        self._segments = document.segments
+        joined: list[str] = []
+        position = 0
+        for segment in document.segments:
+            self._starts.append(position)
+            joined.append(_blank_running_title(segment.text))
+            position += len(segment.text) + len(_PAGE_BREAK)
+        self.text = _PAGE_BREAK.join(joined)
+
+    def locator(self, whole: str | None) -> str | None:
+        """Turn "offset:120-980" of the whole text into "p.1:120-600|p.2:0-377"."""
+
+        span = re.fullmatch(r"offset:(\d+)-(\d+)", whole or "")
+        if span is None:
+            return whole
+        start, end = int(span[1]), int(span[2])
+        parts = []
+        for segment, first in zip(self._segments, self._starts, strict=True):
+            begin, stop = max(start - first, 0), min(end - first, len(segment.text))
+            if begin < stop and self.text[first + begin : first + stop].strip():
+                parts.append(f"{segment.locator}:{begin}-{stop}")
+        return "|".join(parts) or whole
 
 
-def _continuation_text(value: str) -> str:
-    """Keep the complete normalized page prefix when it continues a turn."""
+def _blank_running_title(page: str) -> str:
+    """Blank the title and number printed on every page; every position stays the same.
 
-    return normalize_text(value)
+    The line break goes too: a sentence that runs over the page stays in one paragraph.
+    """
 
-
-def _append_continuation(
-    speech: ParsedSpeech,
-    continuation: str,
-    locator: str,
-    source_end: int,
-) -> ParsedSpeech:
-    """Stitch an unmarked next-page prefix into the preceding speech."""
-
-    source_locator = speech.source_locator
-    source_locator = locator if source_locator is None else f"{source_locator}|{locator}"
-    return replace(
-        speech,
-        text=normalize_text(f"{speech.text}\n{continuation}"),
-        source_locator=source_locator,
-        source_end=source_end,
-    )
+    lines = page.splitlines(keepends=True)
+    started = False
+    for index, line in enumerate(lines):
+        title = PAGE_HEADER.fullmatch(line.strip()) is not None
+        if title or not (started or line.strip()):
+            lines[index] = " " * len(line)
+        started = started or not (title or not line.strip())
+    return "".join(lines)
 
 
 __all__ = ["TranscriptEvidence", "extract_transcript_evidence"]

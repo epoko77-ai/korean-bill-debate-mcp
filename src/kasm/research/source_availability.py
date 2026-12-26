@@ -37,6 +37,8 @@ _SOURCE_BY_DATASET: Final = {
     DATASET_BY_SOURCE[MeetingSource.PLENARY]: "plenary_minutes",
     DATASET_BY_SOURCE[MeetingSource.COMMITTEE]: "committee_minutes",
     DATASET_BY_SOURCE[MeetingSource.SUBCOMMITTEE]: "subcommittee_minutes",
+    DATASET_BY_SOURCE[MeetingSource.AUDIT]: "audit_minutes",
+    DATASET_BY_SOURCE[MeetingSource.INVESTIGATION]: "investigation_minutes",
 }
 
 

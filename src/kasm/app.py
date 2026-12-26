@@ -166,7 +166,7 @@ _TOPIC_KIND_WEIGHTS = {
 _ACTION_WEIGHT = 0.2
 _ASKS_OFFICIALS = re.compile(r"(?:정부|장관|차관|부처)(?:의|측)?\s*(?:답변|입장|의견|설명|해명)")
 _ANSWERING_SPEAKER = re.compile(
-    r"^\s*(?:증인|정부위원)|총리|장관|차관|처장|청장|실장|국장|과장|정책관|심의관"
+    r"^\s*(?:증인|정부위원)|총리|장관|차관|처장|청장|실장|국장|과장|정책관|심의관|사장|회장|총재|후보자"
 )
 _LAW_NAME = re.compile(r"^.+?(?:법률|법)(?=\s|안|$)")
 # "국가를 당사자로 하는" names one law; its first word alone names any of them.
@@ -518,6 +518,7 @@ class LocalServices:
         assembly_term: int | None = None,
         committee: str | None = None,
         remarks: int = _REMARK_LIMIT,
+        meeting_type: str | None = None,
     ) -> dict[str, Any]:
         """Return the bills (at most *limit*) and the remarks on an issue.
 
@@ -539,6 +540,7 @@ class LocalServices:
             **({"date_from": date_from} if date_from else {}),
             **({"date_to": date_to} if date_to else {}),
             **({"assembly_term": assembly_term} if assembly_term is not None else {}),
+            **({"meeting_type": meeting_type} if meeting_type else {}),
         }
         all_speeches = self.search(
             " ".join(spoken_terms) if spoken_terms and self.hybrid is None else query,
@@ -1161,6 +1163,14 @@ def _subject_terms(query: str, exact_bills: list[dict[str, Any]]) -> list[str]:
             continue
         subjects.append(forms[-1])
     return list(dict.fromkeys(subjects))
+
+
+def subject_words(query: str) -> tuple[str, ...]:
+    """Return the words that a speaker would use for what *query* is about."""
+
+    return tuple(
+        word for word in _spoken_terms(_subject_terms(query, [])) if not is_policy_action(word)
+    )
 
 
 def reviewed_terms(query: str) -> list[str]:

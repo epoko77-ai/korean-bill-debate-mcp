@@ -86,6 +86,29 @@ _LINKING_KINDS = frozenset(
 )
 
 
+_LIST_KINDS = frozenset(
+    {
+        "metadata_source_incomplete",
+        "bill_metadata_rejected_rows",
+        "meeting_metadata_rejected_rows",
+        "bill_metadata_missing_date",
+        "meeting_metadata_missing_date",
+        "bill_metadata_missing_committee",
+        "meeting_metadata_missing_committee",
+        "requested_date_scope_not_fully_represented",
+    }
+)
+_DOCUMENT_KINDS = frozenset(
+    {
+        "document_failed",
+        "bill_text_missing",
+        "bill_document_discovery_failed",
+        "page_aware_transcript_failed",
+        "transcript_no_speeches",
+        "minutes_metadata_link_missing",
+    }
+)
+
 # One line of these kinds stands for many records and ends with their number.
 # Other kinds may end with a number too, but there it is a bill number.
 _COUNTED_KINDS = frozenset(
@@ -145,10 +168,62 @@ def public_coverage(coverage: Mapping[str, Any]) -> dict[str, Any]:
     hidden = ordered[MAX_GAP_KINDS:]
     return {
         **coverage,
+        "levels": _levels(axes, kinds),
         "evidence": axes,
         "gap_summary": [kind.to_dict(name) for name, kind in shown],
         "gap_kinds_not_shown": len(hidden),
         "gap_records_not_shown": sum(kind.records(name) for name, kind in hidden),
+    }
+
+
+def _levels(axes: Mapping[str, Any], kinds: Mapping[str, _GapKind]) -> dict[str, Any]:
+    """Say what is complete and what is not, instead of one "partial" for everything.
+
+    A topic search can finish the official lists and every document it selected. It cannot
+    open the tens of thousands of documents whose title names something else, so the ledger
+    as a whole never becomes complete, however well the rest went.
+    """
+
+    pending = any(
+        isinstance(axis, Mapping) and bool(axis.get("pending_count")) for axis in axes.values()
+    )
+
+    def records(names: frozenset[str]) -> dict[str, int]:
+        return {name: kinds[name].records(name) for name in kinds if name in names}
+
+    matched = any(
+        isinstance(axis, Mapping) and bool(axis.get("matched_count")) for axis in axes.values()
+    )
+    lists, documents = records(_LIST_KINDS), records(_DOCUMENT_KINDS)
+    unopened = {
+        label: kinds[name].records(name) if name in kinds else 0
+        for label, name in (
+            ("bills", "bill_full_text_candidate_universe_not_scanned"),
+            ("meetings", "meeting_full_text_candidate_universe_not_scanned"),
+        )
+    }
+    return {
+        "official_lists": {
+            "complete": not pending and not lists,
+            "meaning_ko": "의안·회의 공식 목록을 끝까지 받아 제목과 안건명을 모두 대조했는지",
+            **({"gaps": lists} if lists else {}),
+        },
+        "selected_documents": {
+            "complete": matched and not pending and not documents,
+            "meaning_ko": (
+                "주제와 맞아 고른 의안 원문·검토보고서·회의록을 모두 읽었는지"
+                if matched or pending
+                else "제목이나 안건명이 주제와 맞는 의안과 회의가 없어 읽은 원문이 없습니다. "
+                "질문에 법률 이름이나 소관 위원회를 넣으면 다시 찾습니다. 위원회를 넣으면 그 "
+                "위원회의 국정감사까지 읽습니다."
+            ),
+            **({"gaps": documents} if documents else {}),
+        },
+        "documents_with_other_titles": {
+            "complete": not pending and not any(unopened.values()),
+            "meaning_ko": "제목이나 안건명에 주제어가 없는 자료의 본문까지 열어 보았는지",
+            "not_opened": unopened,
+        },
     }
 
 
