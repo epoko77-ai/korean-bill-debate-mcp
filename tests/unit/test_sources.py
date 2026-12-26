@@ -10,6 +10,9 @@ def test_all_catalog_entries_are_open_assembly_only() -> None:
         "nzbyfwhwaoanttzje",
         "ncwgseseafwbuheph",
         "VCONFSUBCCONFLIST",
+        "VCONFAPIGCONFLIST",
+        "VCONFPIPCONFLIST",
+        "VCONFCHCONFLIST",
     }
 
 
@@ -20,3 +23,6 @@ def test_classifies_all_required_meeting_sources() -> None:
         classify_meeting({"MEETING_NAME": "법안심사소위원회 제1차 회의"})
         is MeetingSource.SUBCOMMITTEE
     )
+    assert classify_meeting(
+        {"CONF_KND": "국정감사 회의록", "CMIT_NM": "보건복지위원회"}
+    ) is MeetingSource.AUDIT

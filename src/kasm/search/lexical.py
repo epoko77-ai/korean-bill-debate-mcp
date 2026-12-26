@@ -78,7 +78,7 @@ class LexicalSearch:
         filter_clauses, filter_parameters = _filter_clauses(filters or SearchFilters())
         rows = self.connection.execute(
             f"""SELECT s.*, m.title AS meeting, m.committee_name_ko AS committee,
-                       m.date, m.source_url AS official_source,
+                       m.meeting_type, m.date, m.source_url AS official_source,
                        -bm25(speeches_fts) AS lexical_score
                 FROM speeches_fts
                 JOIN speeches s ON s.rowid = speeches_fts.rowid
@@ -114,7 +114,8 @@ class LexicalSearch:
 
         rows = self.connection.execute(
             """SELECT s.*, m.title AS meeting, m.committee_name_ko AS committee,
-                      m.date, m.source_url AS official_source, 0.0 AS lexical_score
+                      m.meeting_type, m.date, m.source_url AS official_source,
+                      0.0 AS lexical_score
                FROM speeches s JOIN meetings m ON m.id = s.meeting_id
                WHERE s.meeting_id = ? AND s.agenda = ? ORDER BY s.sequence LIMIT ?""",
             (meeting_id, agenda, limit),

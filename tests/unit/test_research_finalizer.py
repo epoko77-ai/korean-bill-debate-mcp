@@ -846,3 +846,41 @@ def test_empty_but_fully_checked_scope_can_be_complete() -> None:
         entry.candidate_total == entry.checked_count == entry.matched_count == 0
         for entry in product.snapshot.coverage.entries
     )
+
+
+def test_a_pending_bill_has_its_official_stage_and_is_not_a_gap() -> None:
+    plan = plan_research("형사소송법 법안과 처리 상태", as_of=NOW)
+    stages = {
+        "COMMITTEE_DT": "2026-06-12",
+        "CMT_PRESENT_DT": None,
+        "CMT_PROC_DT": None,
+        "CMT_PROC_RESULT_CD": None,
+        "LAW_SUBMIT_DT": None,
+        "LAW_PRESENT_DT": None,
+        "LAW_PROC_DT": None,
+        "LAW_PROC_RESULT_CD": None,
+        "PROC_DT": None,
+        "PROC_RESULT": None,
+    }
+    row = {**_bill_row("2219564"), **stages}
+    row.pop("status", None)
+    discovery_collection = _collection(bills=(row,))
+    context = _context(
+        plan=plan,
+        discovery_collection=discovery_collection,
+        status_collection=_collection(),
+        resolution=resolve_metadata_candidates(plan, discovery_collection),
+        manifest=DocumentWorkManifest.create((), (BillDocumentDiscovery("2219564"),)),
+        outcomes=(),
+    )
+
+    product = ConnectedResearchFinalizer(build_sha="build-finalizer").finalize(context)
+
+    (status,) = [
+        item
+        for item in product.snapshot.evidence
+        if item.evidence_type is EvidenceType.BILL_STATUS
+    ]
+    assert "소관위 회부(2026-06-12) → 본회의 결과 없음" in status.text
+    coverage = {item.evidence_type: item for item in product.snapshot.coverage.entries}
+    assert coverage[EvidenceType.BILL_STATUS].matched_count == 1

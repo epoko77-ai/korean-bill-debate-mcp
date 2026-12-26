@@ -8,6 +8,7 @@ split into sentences, and it is procedural only when every sentence is.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from enum import StrEnum
 from typing import Final
 
@@ -29,9 +30,10 @@ _MAX_PROCEDURAL_CHARS: Final = 600
 _MAX_FRAGMENT_CHARS: Final = 16
 _MIN_STATEMENT_CHARS: Final = 6
 
-# "20 제429회-보건복지소위제2차(2025년11월18일)", printed into the speech at a page break.
+# "20 제429회-보건복지소위제2차(2025년11월18일)" or "6 2025년도국감-보건복지(2025년10월14일)",
+# printed into the speech at a page break.
 PAGE_HEADER: Final = re.compile(
-    r"(?:\d{1,3}\s*)?제\d+회-\S{2,40}?\(\d{4}년\d{1,2}월\d{1,2}일\)(?:\s*\d{1,3}(?=\s|$))?"
+    r"(?:\d{1,3}\s*)?(?:제\d+회|\d{4}년도국[감조])-\S{2,40}?\(\d{4}년\d{1,2}월\d{1,2}일\)(?:\s*\d{1,3}(?=\s|$))?"
 )
 _NOISE: Final = re.compile(
     PAGE_HEADER.pattern +
@@ -100,6 +102,10 @@ _FRACTION: Final = re.compile(r"\d분의\d")
 _POSITION: Final = re.compile(
     r"동의(?!안|하시|하십)|반대|찬성|수용|이견|이의있|곤란|가능|불가|신중|철회|보류|합의|통과|폐기|삭제"
 )
+# Words that give a reason or take a side.
+REASONING: Final = re.compile(
+    r"때문|필요|우려|반대|찬성|동의|문제|위해|따라서|의견|입장|부담|침해|개선|대안|검토"
+)
 
 
 def classify_remark(text: str, role: str | None = None) -> RemarkKind:
@@ -141,4 +147,17 @@ def classify_remark(text: str, role: str | None = None) -> RemarkKind:
     return RemarkKind.PROCEDURAL
 
 
-__all__ = ["PAGE_HEADER", "RemarkKind", "classify_remark"]
+def remark_weight(text: str, role: str | None, terms: Iterable[str]) -> float:
+    """Estimate how much a remark says about the subject that *terms* name."""
+
+    substantive = classify_remark(text, role) is RemarkKind.SUBSTANTIVE
+    letters = re.sub(r"\s+", "", text)
+    return (
+        4 * substantive
+        + min(3, len(set(REASONING.findall(text))))
+        + min(5, sum(re.sub(r"\s+", "", term) in letters for term in terms))
+        + min(len(text), 600) / 200
+    )
+
+
+__all__ = ["PAGE_HEADER", "REASONING", "RemarkKind", "classify_remark", "remark_weight"]

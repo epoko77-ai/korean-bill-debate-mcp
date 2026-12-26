@@ -20,7 +20,7 @@ from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, cast
 
-from kasm.adapters.korea.bills import BILL_STATUS_DATASET
+from kasm.adapters.korea.bills import BILL_STATUS_DATASET, official_stages
 from kasm.adapters.korea.client import ApiPage, ApiResult, AssemblyOpenApiClient
 from kasm.adapters.korea.ingestion import meeting_from_open_assembly_row
 from kasm.adapters.korea.pipeline import OpenAssemblyPipeline
@@ -65,6 +65,7 @@ from .results import (
     ResearchSnapshot,
     ResearchSnapshotSummary,
 )
+from .subject import keep_subject, subject_concepts
 from .transcript_evidence import TranscriptEvidence, extract_transcript_evidence
 
 if TYPE_CHECKING:
@@ -2760,7 +2761,9 @@ class ResearchEngine:
             for outcome in outcomes
             if outcome.status is DocumentOutcomeStatus.FAILED
         )
-        transcripts, transcript_gaps = _page_aware_transcripts(metadata, outcomes)
+        transcripts, transcript_gaps = _page_aware_transcripts(
+            metadata, outcomes, subject_concepts(gateway.job.contract.query)
+        )
         gaps = (*metadata.coverage_gaps, *document_gaps, *transcript_gaps)
         job = self._required_job(research_id)
         context = FinalizationContext(
@@ -4551,8 +4554,8 @@ def _strict_filter(
     )
     meetings, meeting_report = _filter_family(
         collection.meetings,
-        date_fields=("CONF_DATE", "MEETING_DATE", "MTG_DATE", "date"),
-        committee_fields=("COMM_NAME", "COMMITTEE", "COMMITTEE_NAME", "committee"),
+        date_fields=("CONF_DATE", "CONF_DT", "MEETING_DATE", "MTG_DATE", "date"),
+        committee_fields=("COMM_NAME", "CMIT_NM", "COMMITTEE", "COMMITTEE_NAME", "committee"),
         date_from=date_from,
         date_to=date_to,
         committees=committees,
@@ -4773,8 +4776,10 @@ def _metadata_coverage_gaps(
         if not status.coverage.source_complete:
             gaps.append(CoverageGap((EvidenceType.BILL_STATUS,), "bill_status_source_incomplete"))
         found = {str(row.get("BILL_NO", row.get("bill_no"))).strip() for row in status.bills}
-        for bill_number in _accepted_bill_numbers(discovery.resolution):
-            if bill_number not in found:
+        for decision in discovery.resolution.bills.accepted:
+            bill_number = _candidate_bill_number(decision)
+            # The bill list itself says how far a bill that is still pending has come.
+            if bill_number not in found and official_stages(decision.candidate) is None:
                 gaps.append(
                     CoverageGap(
                         (EvidenceType.BILL_STATUS,),
@@ -4810,6 +4815,7 @@ def _metadata_coverage_gaps(
 def _page_aware_transcripts(
     metadata: MetadataStageState,
     outcomes: Sequence[DocumentOutcome],
+    concepts: Sequence[Sequence[str]],
 ) -> tuple[tuple[TranscriptEvidence, ...], tuple[CoverageGap, ...]]:
     """Adapt successful minutes page segments into locator-safe speech evidence."""
 
@@ -4849,6 +4855,9 @@ def _page_aware_transcripts(
                 retrieved_at=document.parsed_at,
             )
             transcript = extract_transcript_evidence(meeting, document)
+            whole = bool(transcript.speeches)
+            if meeting.meeting_type == MeetingSource.AUDIT:
+                transcript = keep_subject(transcript, concepts)
         except Exception as exc:
             gaps.append(
                 CoverageGap(
@@ -4865,7 +4874,7 @@ def _page_aware_transcripts(
                     f"transcript_parse_gaps:{outcome.work_id}:{len(transcript.failures)}",
                 )
             )
-        if not transcript.speeches:
+        if not whole:
             gaps.append(
                 CoverageGap(
                     speech_types,

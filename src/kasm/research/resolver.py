@@ -13,7 +13,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+from kasm.adapters.korea.sources import MeetingSource, classify_meeting
+from kasm.audits import split_audit_question
 from kasm.search.law_names import full_law_titles
+from kasm.search.terminology import committee_names
 
 from .collector import MetadataCollection, MetadataKind
 from .planner import ResearchPlan
@@ -25,6 +28,10 @@ from .relevance import (
     rank_relevance_results,
     title_key,
 )
+
+# Audits are long. Only the committees that handle a real share of the bills are read.
+_MAX_AUDITED_COMMITTEES = 2
+_MIN_AUDITED_SHARE = 0.2
 
 
 class ExactBillNotFoundError(ValueError):
@@ -177,7 +184,7 @@ class MetadataCandidateResolver:
 
     def resolve(self, plan: ResearchPlan, collection: MetadataCollection) -> MetadataResolution:
         criteria = RelevanceCriteria.from_query(
-            plan.contract.query,
+            split_audit_question(plan.contract.query)[0],
             full_title=_confirmed_full_title(plan.contract.query, collection.bills),
             bill_numbers=plan.contract.bill_numbers,
             committees=plan.contract.committees,
@@ -204,7 +211,10 @@ class MetadataCandidateResolver:
                 accepted_bill_numbers,
             )
         else:
-            meetings = _resolve_set(MetadataKind.MEETING, collection.meetings, criteria)
+            meetings = _with_audits(
+                _resolve_set(MetadataKind.MEETING, collection.meetings, criteria),
+                criteria.committees or _committees_in_charge(bills),
+            )
         return MetadataResolution(
             query=plan.contract.query,
             source_hash=collection.source_hash,
@@ -351,6 +361,60 @@ def _resolve_set(
     return CandidateSetResolution(kind=kind, decisions=decisions, accepted=accepted)
 
 
+def _committees_in_charge(bills: CandidateSetResolution) -> tuple[str, ...]:
+    """Return the committees that handle a real share of the accepted bills."""
+
+    handled = Counter(
+        str(decision.candidate.get("COMMITTEE") or decision.candidate.get("COMMITTEE_NM") or "")
+        for decision in bills.accepted
+    )
+    handled.pop("", None)
+    return tuple(
+        committee
+        for committee, count in handled.most_common(_MAX_AUDITED_COMMITTEES)
+        if count >= _MIN_AUDITED_SHARE * bills.accepted_count
+    )
+
+
+def _with_audits(
+    meetings: CandidateSetResolution, committees: Sequence[str]
+) -> CandidateSetResolution:
+    """Accept the audits held by *committees*.
+
+    An audit has no agenda, so nothing in its row can match a topic. Whether the subject
+    came up is decided from the minutes.
+    """
+
+    names = {name for committee in committees for name in committee_names(committee)}
+    audits = {
+        decision.candidate_id: replace(
+            decision,
+            accepted=True,
+            match_reasons=(f"audit_of_committee:{decision.candidate['CMIT_NM']}",),
+            rejection_reasons=(),
+        )
+        for decision in meetings.decisions
+        if not decision.accepted
+        and classify_meeting(decision.candidate) is MeetingSource.AUDIT
+        and decision.candidate.get("CMIT_NM") in names
+        and not any(
+            "mismatch" in reason or "date" in reason for reason in decision.rejection_reasons
+        )
+    }
+    if not audits:
+        return meetings
+    newest_first = sorted(
+        audits.values(),
+        key=lambda decision: (str(decision.candidate.get("CONF_DT") or ""), decision.candidate_id),
+        reverse=True,
+    )
+    return CandidateSetResolution(
+        kind=meetings.kind,
+        decisions=tuple(audits.get(item.candidate_id, item) for item in meetings.decisions),
+        accepted=(*meetings.accepted, *newest_first),
+    )
+
+
 def _has_proposer_scope(criteria: RelevanceCriteria) -> bool:
     return bool(
         criteria.representative_proposer_names
@@ -427,7 +491,7 @@ def _prepare_candidate(
         # one canonical field contract, so adapt the metadata without dropping
         # or rewriting the original candidate returned in the decision.
         if "date" not in scored:
-            for field in ("CONF_DATE", "MEETING_DATE", "MTG_DATE"):
+            for field in ("CONF_DATE", "CONF_DT", "MEETING_DATE", "MTG_DATE"):
                 value = candidate.get(field)
                 if value is not None and str(value).strip():
                     scored["date"] = value

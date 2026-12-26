@@ -20,7 +20,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from http.client import IncompleteRead
-from io import BytesIO
 from typing import Any, Final, Never
 
 from kasm import __version__
@@ -30,6 +29,7 @@ from kasm.adapters.korea.documents import (
     BillDocumentIdentityError,
     BillDocumentsClient,
 )
+from kasm.adapters.korea.pdf_text import extract_pdf_pages
 
 from .documents import (
     OfficialDocumentKind,
@@ -45,6 +45,7 @@ _MINUTES_HOST: Final = "record.assembly.go.kr"
 _BILL_DOCUMENT_HOST: Final = "likms.assembly.go.kr"
 _DEFAULT_MAX_BYTES: Final = 50 * 1024 * 1024
 _DEFAULT_CHUNK_BYTES: Final = 64 * 1024
+_PARSE_TIMEOUT_SECONDS: Final = 60.0
 _BILL_ID: Final = re.compile(r"[A-Za-z0-9_]+")
 _BILL_NO: Final = re.compile(r"\d{7}")
 _USER_AGENT: Final = f"Mozilla/5.0 (compatible; KoreanBillDebateMCP/{__version__})"
@@ -737,21 +738,9 @@ def _raise_http_status(status: int) -> Never:
 
 
 def _extract_pdf_pages(content: bytes) -> tuple[str, ...]:
-    """Extract every page with pypdf; callers add stable page locators."""
+    """Extract every page the way the quick answers do; callers add stable page locators."""
 
-    from pypdf import PdfReader
-
-    reader = PdfReader(BytesIO(content), strict=False)
-    if reader.is_encrypted and reader.decrypt("") == 0:
-        raise ValueError("encrypted PDF cannot be opened without a password")
-    pages: list[str] = []
-    for page in reader.pages:
-        try:
-            text = page.extract_text(extraction_mode="layout") or ""
-        except TypeError:  # pragma: no cover - compatibility with older pypdf
-            text = page.extract_text() or ""
-        pages.append(text)
-    return tuple(pages)
+    return extract_pdf_pages(content, timeout=_PARSE_TIMEOUT_SECONDS)
 
 
 __all__ = [

@@ -14,7 +14,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 
-from kasm.core.remarks import PAGE_HEADER, RemarkKind, classify_remark
+from kasm.core.remarks import PAGE_HEADER, REASONING, remark_weight
 
 DetailLevel = Literal["standard", "full", "audit"]
 
@@ -22,6 +22,9 @@ _STAGES: Final = {
     "subcommittee": "소위원회",
     "standing_committee": "상임위원회",
     "plenary": "본회의",
+    "audit": "국정감사",
+    "investigation": "국정조사",
+    "hearing": "청문회",
 }
 
 
@@ -73,9 +76,6 @@ _MAX_PER_SPEAKER: Final = 3
 _MAX_EVENTS: Final = 10
 
 _SENTENCE_END: Final = re.compile(r"(?<=[.?!…])\s+")
-_REASONING: Final = re.compile(
-    r"때문|필요|우려|반대|찬성|동의|문제|위해|따라서|의견|입장|부담|침해|개선|대안|검토"
-)
 _STANCE: Final = re.compile(r"반대|찬성|동의")
 _NUMBERED: Final = re.compile(
     r"(?:첫째|둘째|셋째|넷째|다섯째|(?:첫|두|세|네|다섯)\s?번째|마지막으로)(?:는|로)?[,\s]"
@@ -284,6 +284,7 @@ def _remarks(
                 and str(item.get("agenda") or "").startswith(_JOINT)
                 and not any(_letters(word) in _letters(text) for word in words)
             )
+            weight = 0.0 if elsewhere else remark_weight(text, str(item.get("role") or ""), words)
             found[speech_id] = _Remark(
                 speech_id=speech_id,
                 stage=str(stage),
@@ -291,23 +292,10 @@ def _remarks(
                 text=text,
                 terms=words,
                 rank=rank.get(speech_id, len(rank)),
-                weight=0.0 if elsewhere else _weight(text, str(item.get("role") or ""), words),
+                weight=weight,
                 elsewhere=elsewhere,
             )
     return list(found.values())
-
-
-def _weight(text: str, role: str, terms: tuple[str, ...]) -> float:
-    """Estimate how much a remark says about the subject."""
-
-    substantive = classify_remark(text, role) is RemarkKind.SUBSTANTIVE
-    letters = _letters(text)
-    return (
-        4 * substantive
-        + min(3, len(set(_REASONING.findall(text))))
-        + min(5, sum(_letters(term) in letters for term in terms))
-        + min(len(text), 600) / 200
-    )
 
 
 def _select(remarks: Sequence[_Remark], limit: int, *, by_rank: bool) -> list[_Remark]:
@@ -405,6 +393,21 @@ def _checked(
         if not spoken[stage] and state not in {"", "not_checked", "discussion_found"}:
             row["state"] = state
         rows.append(row)
+    audits = _mapping(_mapping(payload.get("live_refresh")).get("audits"))
+    if found := _integer(audits.get("found")):
+        # The rows above count only the audits that were quoted.
+        rows = [row for row in rows if row["stage"] != _STAGES["audit"]]
+        rows.append(
+            {
+                "stage": _STAGES["audit"],
+                "meetings_found": found,
+                "meetings_read": _integer(audits.get("read")),
+                "remarks_found": max(
+                    spoken["audit"],
+                    _integer(_mapping(ledger.get("audit")).get("discovered_count")),
+                ),
+            }
+        )
     return rows
 
 
@@ -516,13 +519,12 @@ def _limits(payload: Mapping[str, Any]) -> list[str]:
             f"'{', '.join(words)}'이(가) 들어간 의안명이나 발언을 찾지 못했습니다. "
             "정식 법안명이나 다른 표현으로 다시 찾아볼 수 있습니다."
         )
-    by_agenda = (
-        _mapping(refresh.get("temporal_scope")).get("candidate_basis") == "agenda_title_topic"
-    )
+    basis = _mapping(refresh.get("temporal_scope")).get("candidate_basis")
+    by_agenda = basis == "agenda_title_topic"
     unread = _unread(payload)
     if unread and (by_agenda or payload.get("target_resolution")):
         limits.append(f"찾은 회의 중 {unread}건은 아직 읽지 않았습니다.")
-    elif unread:
+    elif unread and basis != "audits_of_committee":
         limits.append("안건명에 주제어가 있는 회의가 없어 최근 회의 일부만 읽었습니다.")
     if failed := _integer(refresh.get("minutes_failures")):
         limits.append(f"회의록 {failed}건은 내려받지 못했습니다.")
@@ -535,10 +537,39 @@ def _limits(payload: Mapping[str, Any]) -> list[str]:
         limits.append(
             "안건명에 주제어가 있는 회의를 찾았습니다. 다른 안건에서 나온 발언은 빠질 수 있습니다."
         )
+    limits += _audit_limits(_mapping(refresh.get("audits")))
     committees = _mapping(payload.get("committee_scope"))
     if committees and committees.get("complete") is not True:
         limits.append(f"요청한 위원회 중 {committees.get('applied')}만 찾아봤습니다.")
     return limits
+
+
+def _audit_limits(audits: Mapping[str, Any]) -> list[str]:
+    """Say how many audits of the committee were read; an audit has no agenda to search."""
+
+    if not audits:
+        return [
+            "국정감사 회의록은 읽지 않았습니다. "
+            "질문에 '국정감사에서'를 넣으면 소관 위원회의 국정감사 발언을 찾습니다."
+        ]
+    names = "·".join(str(name) for name in audits.get("committees") or ())
+    if not names:
+        return [
+            "소관 위원회를 정하지 못해 국정감사 회의록은 읽지 않았습니다. "
+            "committees에 위원회 이름을 넣으면 읽습니다."
+        ]
+    if audits.get("list_unavailable"):
+        return ["국정감사 회의록 목록을 받지 못해 국정감사 발언은 확인하지 못했습니다."]
+    found, read = _integer(audits.get("found")), _integer(audits.get("read"))
+    if not found:
+        return [f"{names}의 국정감사 회의록을 찾지 못했습니다."]
+    if read < found:
+        by_year = "'2025년 국정감사에서'처럼 연도를 넣으면 그해 회의록을 읽습니다."
+        return [
+            f"{names} 국정감사 회의록 {found}건 중 {read}건을 읽었습니다."
+            + ("" if audits.get("years") else f" {by_year}")
+        ]
+    return []
 
 
 def passage(text: str, terms: Iterable[str], limit: int) -> str:
@@ -564,7 +595,7 @@ def passage(text: str, terms: Iterable[str], limit: int) -> str:
         return _joined(sentences, points)
     letters = [_letters(sentence) for sentence in sentences]
     hits = [frozenset(word for word in words if word in value) for value in letters]
-    reasons = [bool(_REASONING.search(sentence)) for sentence in sentences]
+    reasons = [bool(REASONING.search(sentence)) for sentence in sentences]
     best: tuple[float, int, int] = (0.0, 0, 0)
     for first in range(len(sentences)):
         length = -1

@@ -512,11 +512,13 @@ class KasmTools:
                 {"research_id": research_id, "page_size": 20},
                 ko=(
                     "핵심 자료와 법안·회의·문서 전체 지도를 먼저 읽으세요. partial이면 "
+                    "coverage.levels로 끝난 단계와 남은 단계를 나누어 말하고 "
                     "coverage.gap_summary의 누락 사유를 종류별로 밝히세요."
                 ),
                 en=(
                     "Read the core-first map of every bill, meeting, and document. If status "
-                    "is partial, disclose each kind of gap in coverage.gap_summary."
+                    "is partial, say from coverage.levels which stage is complete and which is "
+                    "not, and disclose each kind of gap in coverage.gap_summary."
                 ),
             )
         elif status in {"failed", "expired"}:
@@ -1018,7 +1020,8 @@ class KasmTools:
         - "audit": 근거 장부까지 담은 원자료(5만 자 이상). 검증 작업용입니다.
 
         ``more.next_minutes_offset`` continues with meetings that were not read yet; call it only
-        when the user wants more. 전건·전수·역대 조사만 ``exhaustive=true``로 호출하세요. For
+        when the user wants more. 전건·전수·역대 조사만 ``exhaustive=true``로 호출하세요.
+        국정감사 발언은 질문에 "국정감사"를 넣고 ``committees``에 소관 위원회를 주세요. For
         unfamiliar English subjects give short Korean keywords in ``korean_query``.
         """
         if not query.strip():

@@ -45,6 +45,8 @@ class OfficialSourceKind(StrEnum):
     PLENARY_MINUTES = "plenary_minutes"
     COMMITTEE_MINUTES = "committee_minutes"
     SUBCOMMITTEE_MINUTES = "subcommittee_minutes"
+    AUDIT_MINUTES = "audit_minutes"
+    INVESTIGATION_MINUTES = "investigation_minutes"
     REVIEW_REPORT_INDEX = "review_report_index"
     REVIEW_REPORT_PDF = "review_report_pdf"
 
@@ -66,6 +68,13 @@ class OfficialSource:
     collection_rule: str
     deferred: bool = False
 
+
+# Hearings are left out: most of them are in the committee source as well, and one
+# sitting must not count twice.
+_OVERSIGHT_MINUTES: Final = (
+    (OfficialSourceKind.AUDIT_MINUTES, MeetingSource.AUDIT),
+    (OfficialSourceKind.INVESTIGATION_MINUTES, MeetingSource.INVESTIGATION),
+)
 
 OFFICIAL_RESEARCH_SOURCES: Final = (
     OfficialSource(
@@ -103,6 +112,16 @@ OFFICIAL_RESEARCH_SOURCES: Final = (
         "GET",
         DATASET_BY_SOURCE[MeetingSource.SUBCOMMITTEE],
         "fetch_all_once_per_assembly_term_then_filter_dates_locally",
+    ),
+    *(
+        OfficialSource(
+            kind,
+            f"{OPEN_ASSEMBLY_BASE_URL}/{DATASET_BY_SOURCE[source]}",
+            "GET",
+            DATASET_BY_SOURCE[source],
+            "fetch_all_once_per_assembly_term_then_filter_dates_locally",
+        )
+        for kind, source in _OVERSIGHT_MINUTES
     ),
     OfficialSource(
         OfficialSourceKind.REVIEW_REPORT_INDEX,
@@ -570,6 +589,8 @@ class ResearchPartitionPlanner:
             source_kinds.append(OfficialSourceKind.COMMITTEE_MINUTES)
             if not exact_numbers:
                 source_kinds.append(OfficialSourceKind.SUBCOMMITTEE_MINUTES)
+                if needs_all_minutes:
+                    source_kinds.extend(kind for kind, _source in _OVERSIGHT_MINUTES)
         if needs_reviews:
             source_kinds.extend(
                 (
@@ -824,19 +845,23 @@ class ResearchPartitionPlanner:
                         local_committees=(committee,) if committee else (),
                     )
                 )
-        # The dedicated source is intentionally one full-term fetch.  Its public
+        # Each dedicated source is intentionally one full-term fetch.  Its public
         # contract has no reliable month filter; complete pagination followed by
         # the explicit local date/committee filters is the fail-closed strategy.
-        result.append(
+        result.extend(
             _planned_partition(
-                OfficialSourceKind.SUBCOMMITTEE_MINUTES,
+                kind,
                 MetadataKind.MEETING,
-                DATASET_BY_SOURCE[MeetingSource.SUBCOMMITTEE],
+                DATASET_BY_SOURCE[source],
                 {"ERACO": f"제{assembly_term}대"},
                 self.page_size,
                 local_date_from=date_from,
                 local_date_to=date_to,
                 local_committees=committees,
+            )
+            for kind, source in (
+                (OfficialSourceKind.SUBCOMMITTEE_MINUTES, MeetingSource.SUBCOMMITTEE),
+                *(_OVERSIGHT_MINUTES if include_plenary else ()),
             )
         )
         return result

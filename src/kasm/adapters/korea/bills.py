@@ -17,6 +17,36 @@ BILL_STATUS_DATASET = "nwbpacrgavhjryiph"
 BILL_CATALOG_URL = "https://open.assembly.go.kr/portal/data/service/selectAPIServicePage.do"
 _BILL_NUMBER = re.compile(r"(?<!\d)\d{7}(?!\d)")
 _SQL_CHUNK_SIZE = 400
+# The bill list carries every one of these fields. They are empty until the stage is reached.
+_STAGES = (
+    ("소관위 회부", "COMMITTEE_DT", None),
+    ("소관위 상정", "CMT_PRESENT_DT", None),
+    ("소관위", "CMT_PROC_DT", "CMT_PROC_RESULT_CD"),
+    ("법사위 회부", "LAW_SUBMIT_DT", None),
+    ("법사위 상정", "LAW_PRESENT_DT", None),
+    ("법사위", "LAW_PROC_DT", "LAW_PROC_RESULT_CD"),
+    ("본회의", "PROC_DT", "PROC_RESULT"),
+)
+
+
+def official_stages(row: Mapping[str, Any]) -> str | None:
+    """Say how far a bill has come, or nothing when *row* does not carry the stage fields.
+
+    A pending bill is in no list of processed bills. Its row in the bill list still says
+    when it was referred and discussed, and by its empty fields that nothing was decided.
+    """
+
+    if not all(name in row for _stage, name, _result in _STAGES):
+        return None
+    steps = [
+        " ".join(part for part in (stage, result and str(row.get(result) or "")) if part)
+        + f"({held_on})"
+        for stage, name, result in _STAGES
+        if (held_on := str(row.get(name) or ""))
+    ]
+    if not row.get("PROC_DT") and not row.get("PROC_RESULT"):
+        steps.append("본회의 결과 없음")
+    return " → ".join(steps)
 
 
 def _first(row: Mapping[str, Any], *names: str) -> str | None:

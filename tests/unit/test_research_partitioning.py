@@ -131,9 +131,10 @@ def test_unbounded_exact_identifier_stays_bounded_without_narrowing_broad_recall
     )
 
     # A natural-language scope without an exact identifier retains the full
-    # Assembly-term bill universe and every monthly minutes partition.
-    assert broad.coverage.metadata_partition_count == 56
-    assert broad.coverage.meeting_partition_count == 55
+    # Assembly-term bill universe, every monthly minutes partition and the three
+    # whole-term lists: subcommittees, audits and investigations.
+    assert broad.coverage.metadata_partition_count == 58
+    assert broad.coverage.meeting_partition_count == 57
     assert any(
         item.source is OfficialSourceKind.SUBCOMMITTEE_MINUTES
         for item in broad.planned_partitions

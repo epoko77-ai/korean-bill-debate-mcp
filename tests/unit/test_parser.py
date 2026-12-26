@@ -254,3 +254,36 @@ def test_attendance_headings_are_not_speakers(heading: str) -> None:
     source = f"◯위원장 김영호 산회를 선포합니다.\n◯{heading}\n고민정 김문수\n"
 
     assert [speech.speaker_name for speech in parse_transcript(source).speeches] == ["김영호"]
+
+
+@pytest.mark.parametrize(
+    ("line", "speaker"),
+    (
+        ("◯국민연금공단이사장 김태현  확인하겠습니다.", ("김태현", "이사장", "국민연금공단")),
+        ("◯고용노동부장관후보자 김영훈  준비하겠습니다.", ("김영훈", "후보자", None)),
+        ("◯질병관리청장직무대행 임승관  보고드리겠습니다.", ("임승관", None, None)),
+        ("◯나경원 위원  질의하겠습니다.", ("나경원", "위원", None)),
+    ),
+)
+def test_agency_heads_nominees_and_acting_heads_are_speakers(
+    line: str, speaker: tuple[str, str | None, str | None]
+) -> None:
+    speeches = parse_transcript("◯김윤 위원  묻겠습니다.\n" + line).speeches
+
+    assert len(speeches) == 2
+    name, role, organization = speaker
+    assert speeches[1].speaker_name == name
+    if role is not None:
+        assert (speeches[1].speaker_role or "").endswith(role)
+    if organization is not None:
+        assert speeches[1].organization == organization
+
+
+def test_an_audit_ends_with_its_own_closing_note() -> None:
+    speeches = parse_transcript(
+        "◯위원장 박주민  감사를 마치겠습니다.\n(21시02분 감사종료)\n"
+        "◯출석 감사위원(2인)\n김윤  박주민\n"
+    ).speeches
+
+    assert [speech.speaker_name for speech in speeches] == ["박주민"]
+    assert "출석" not in speeches[0].text

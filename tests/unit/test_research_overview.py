@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from datetime import UTC, date, datetime
 
 import pytest
@@ -558,3 +559,54 @@ def test_discovery_state_adds_source_accounting_and_identity_mismatch_fails_clos
 def test_core_limit_is_bounded(limit: int) -> None:
     with pytest.raises(ValueError, match="core_limit"):
         build_research_overview(_snapshot(), core_limit=limit)
+
+
+def _said(identifier: str, day: str, speaker: str, role: str, text: str) -> EvidenceRecord:
+    record = _record(
+        f"evidence:speech:{identifier}",
+        EvidenceType.SPEECHES,
+        f"{day}|60|{identifier}",
+        ("speech_id", identifier),
+        ("speaker", speaker),
+        ("role", role),
+    )
+    return replace(record, text=text)
+
+
+def test_the_core_quotes_what_was_said_on_the_subject_and_not_the_opening() -> None:
+    remarks = (
+        _said("open", "2024-06-11", "안호영", "위원장", "의석을 정돈해 주시기 바랍니다."),
+        _said("aside", "2024-06-12", "이용우", "위원", "임금체불 문제를 먼저 해결해야 합니다."),
+        *(
+            _said(
+                f"law-{number}",
+                f"2025-0{number}-01",
+                "김위상",
+                "위원",
+                "채용절차법은 고쳐야 합니다. 구직자에게 부담을 주기 때문에 반대할 이유가 없습니다.",
+            )
+            for number in range(1, 5)
+        ),
+        _said(
+            "reply",
+            "2025-09-01",
+            "김영훈",
+            "장관",
+            "채용절차법 개정의 필요성에 동의합니다. 다만 시행 시기는 검토하겠습니다.",
+        ),
+    )
+    snapshot = _snapshot((*_records(), *remarks))
+    snapshot = replace(
+        snapshot, contract=replace(snapshot.contract, query="채용절차법 개정 논의 전건")
+    )
+
+    core = build_research_overview(snapshot, core_limit=12).core
+    chosen = [item for item in core if item.evidence_id.startswith("evidence:speech:")]
+    names = [item.evidence_id.rpartition(":")[2] for item in chosen]
+
+    assert "open" not in names
+    assert "aside" not in names
+    assert "reply" in names
+    # Two remarks of one person at most, so that the core is not one voice.
+    assert sum(name.startswith("law-") for name in names) == 2
+    assert "selection:strongest_on_subject" in chosen[0].reasons

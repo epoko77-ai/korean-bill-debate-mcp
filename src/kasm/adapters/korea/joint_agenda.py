@@ -26,7 +26,8 @@ _ITEMS: Final = re.compile(
     r"(?<![조안법의\d])제?(?P<first>\d{1,3})항(?!제?\d)"
     r"(?:(?:부터|에서|내지|~)(?:의사일정)?제?(?P<last>\d{1,3})항)?"
 )
-_BILL: Final = re.compile(r"(?:법률|법)(?:일부개정|전부개정|폐지)?(?:법률)?안")
+_REVISION: Final = r"(?:(?:일부|전부)?개정|폐지)?(?:법률)?안"
+_BILL: Final = re.compile(rf"(?:법률|법){_REVISION}")
 _CHAIR_OPENS: Final = re.compile(
     r"(?:보고|설명)해?(?:주|하)|상정|(?:심사|논의|토론|검토)(?:를|을)?(?:하|시작|계속|이어|마저|다시)"
     r"|마무리|순서"
@@ -70,7 +71,7 @@ class JointAgenda:
 
         chair = bool(_CHAIR.search(role or ""))
         if not chair and not _EXPERT.search(role or ""):
-            return self._label(self._current)
+            return self._label(self._current or self._introduced(text))
         opens = _CHAIR_OPENS if chair else _EXPERT_OPENS
         announced: list[_Items] = []
         following = self._current
@@ -114,10 +115,22 @@ class JointAgenda:
         laws = {_law(title) for title in self._titles.values()}
         named, rest = set(), sentence
         for law in sorted(laws, key=len, reverse=True):
-            if re.search(re.escape(law) + r"(?:일부개정|전부개정|폐지)?(?:법률)?안", rest):
+            if re.search(re.escape(law) + _REVISION, rest):
                 named.add(law)
                 rest = rest.replace(law, "|")
         return tuple(item for item in self._titles.items() if _law(item[1]) in named) or None
+
+    def _introduced(self, text: str) -> _Items:
+        """Return the items of the one law whose bill a member names before any is called.
+
+        "산업안전보건법 개정안 제안설명드리겠습니다." Naming a law alone is not enough: most
+        such remarks are about how it is enforced, not about a bill.
+        """
+
+        found = self._announced(re.sub(r"\s+", "", text)) if _BILL.search(
+            re.sub(r"\s+", "", text)
+        ) else None
+        return found if found and len({_law(title) for _, title in found}) == 1 else ()
 
     def _label(self, items: _Items) -> str:
         chosen = items or self._block
