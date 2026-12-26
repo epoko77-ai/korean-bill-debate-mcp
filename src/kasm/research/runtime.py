@@ -9,11 +9,12 @@ from pathlib import Path
 
 from kasm.adapters.korea.client import AssemblyOpenApiClient
 from kasm.adapters.korea.documents import BillDocumentsClient
+from kasm.adapters.korea.summaries import BillSummaries
 from kasm.corpus import CorpusRepository, VercelBlobCorpusObjectStore
 from kasm.search.terminology import TERMINOLOGY_VERSION
 
 from .artifact_job_storage import ArtifactResearchJobStore
-from .artifacts import VercelBlobResearchArtifactStore
+from .artifacts import BlobShelf, VercelBlobResearchArtifactStore
 from .backend import DurableResearchBackend
 from .bill_documents import OfficialBillDocumentDiscoverer
 from .corpus_runtime import RevisionCorpusRecallProvider
@@ -35,6 +36,15 @@ class HostedResearchRuntime:
     backend: DurableResearchBackend
     artifacts: VercelBlobResearchArtifactStore
     documents: VercelBlobOfficialDocumentStore
+
+
+def hosted_bill_summaries() -> BillSummaries | None:
+    """Share the official bill summaries between requests; they hold nothing of the user."""
+
+    if not (os.getenv("BLOB_READ_WRITE_TOKEN") or os.getenv("VERCEL_BLOB_READ_WRITE_TOKEN")):
+        return None
+    prefix = os.getenv("KBD_BILL_SUMMARY_PREFIX", "kbd/bill-summaries").strip()
+    return BillSummaries(BlobShelf(prefix or "kbd/bill-summaries"))
 
 
 def create_hosted_research_runtime(
@@ -152,6 +162,7 @@ def create_hosted_research_runtime(
         bulk_parallel_fanout=True,
         partition_read_concurrency=partition_read_concurrency,
         corpus_recall_provider=resolved_corpus_provider,
+        bill_summaries=hosted_bill_summaries() or BillSummaries(),
     )
     backend = DurableResearchBackend(
         engine,
@@ -161,4 +172,8 @@ def create_hosted_research_runtime(
     return HostedResearchRuntime(engine, backend, artifacts, documents)
 
 
-__all__ = ["HostedResearchRuntime", "create_hosted_research_runtime"]
+__all__ = [
+    "HostedResearchRuntime",
+    "create_hosted_research_runtime",
+    "hosted_bill_summaries",
+]

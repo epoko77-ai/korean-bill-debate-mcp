@@ -443,6 +443,10 @@ def _more(
         ]
         if detail == "standard":
             how.append('발언을 모두 보려면 explore_issue(같은 질문, detail="full")')
+    summaries = _mapping(_mapping(payload.get("live_refresh")).get("bill_summaries"))
+    listed_bills = {item.get("bill_no") for item in _mappings(payload.get("bills"))}
+    if bills := [str(item) for item in summaries.get("found") or () if item not in listed_bills]:
+        more["bills_not_shown"] = bills
     pagination = _mapping(payload.get("research_pagination"))
     offset = pagination.get("next_minutes_offset")
     if offset is not None:
@@ -471,6 +475,8 @@ def _bill(item: Mapping[str, Any]) -> dict[str, Any]:
         "proposer": item.get("proposer"),
         "proposed_at": item.get("proposed_at"),
         "status": status,
+        # Present when the title does not say what the bill is about.
+        "purpose": item.get("purpose"),
         "url": item.get("official_url") or item.get("source_url"),
     }
     return {name: value for name, value in row.items() if value}
@@ -522,13 +528,18 @@ def _limits(payload: Mapping[str, Any]) -> list[str]:
             f"'{', '.join(words)}'이(가) 들어간 의안명이나 발언을 찾지 못했습니다. "
             "정식 법안명이나 다른 표현으로 다시 찾아볼 수 있습니다."
         )
-    basis = _mapping(refresh.get("temporal_scope")).get("candidate_basis")
+    scope = _mapping(refresh.get("temporal_scope"))
+    basis = scope.get("candidate_basis")
     by_agenda = basis == "agenda_title_topic"
     unread = _unread(payload)
     if unread and (by_agenda or payload.get("target_resolution")):
         limits.append(f"찾은 회의 중 {unread}건은 아직 읽지 않았습니다.")
     elif unread and basis != "audits_of_committee":
-        limits.append("안건명에 주제어가 있는 회의가 없어 최근 회의 일부만 읽었습니다.")
+        names = "·".join(str(name) for name in scope.get("committees_in_charge") or ())
+        limits.append(
+            f"안건명에 주제어가 있는 회의가 없어 {names + ' ' if names else ''}최근 회의 일부만 "
+            "읽었습니다."
+        )
     if failed := _integer(refresh.get("minutes_failures")):
         limits.append(f"회의록 {failed}건은 내려받지 못했습니다.")
     if refresh.get("deadline_exceeded"):
@@ -536,7 +547,13 @@ def _limits(payload: Mapping[str, Any]) -> list[str]:
     read = _integer(refresh.get("checked_candidate_count"))
     if read and not payload.get("speeches") and not payload.get("discussion_threads"):
         limits.append(f"읽은 회의록 {read}건에 이 주제를 다룬 발언이 없습니다.")
-    if by_agenda:
+    summaries = _mapping(refresh.get("bill_summaries"))
+    limits += _summary_limits(summaries)
+    if by_agenda and summaries.get("found"):
+        limits.append(
+            "이 법안들이 안건에 오른 회의를 찾았습니다. 다른 안건에서 나온 발언은 빠질 수 있습니다."
+        )
+    elif by_agenda:
         limits.append(
             "안건명에 주제어가 있는 회의를 찾았습니다. 다른 안건에서 나온 발언은 빠질 수 있습니다."
         )
@@ -546,6 +563,36 @@ def _limits(payload: Mapping[str, Any]) -> list[str]:
     committees = _mapping(payload.get("committee_scope"))
     if committees and committees.get("complete") is not True:
         limits.append(f"요청한 위원회 중 {committees.get('applied')}만 찾아봤습니다.")
+    return limits
+
+
+def _summary_limits(summaries: Mapping[str, Any]) -> list[str]:
+    """Say how bills were found whose titles do not name the subject."""
+
+    considered, unread = _integer(summaries.get("considered")), _integer(summaries.get("unread"))
+    if summaries and not summaries.get("committees"):
+        return [
+            "소관 위원회를 정하지 못해 제목에 주제어가 없는 법안은 찾지 못했습니다. "
+            "committees에 위원회 이름을 넣으면 제안이유를 읽고 찾습니다."
+        ]
+    if not considered:
+        return []
+    names = "·".join(str(name) for name in summaries.get("committees") or ())
+    found = len(summaries.get("found") or ())
+    read = (
+        f"{names} 법안 {considered:,}건 가운데 {considered - unread:,}건의 제안이유를 읽고"
+        if unread
+        else f"{names} 법안 {considered:,}건의 제안이유를 모두 읽고"
+    )
+    limits = [
+        f"제목에 주제어가 있는 법안이 없어 {read} "
+        + (f"{found}건을 골랐습니다." if found else "찾았지만 이 주제의 법안이 없었습니다.")
+    ]
+    if unread:
+        limits.append(
+            f"제안이유 {unread:,}건은 시간 안에 읽지 못했습니다. 같은 질문을 다시 하면 이어서 "
+            "읽습니다."
+        )
     return limits
 
 

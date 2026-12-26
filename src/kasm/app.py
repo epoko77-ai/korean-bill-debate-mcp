@@ -462,6 +462,14 @@ class LocalServices:
         )
         return [dict(row) for row in rows if row is not None]
 
+    def bills_by_number(self, bill_numbers: Iterable[str]) -> list[dict[str, Any]]:
+        """Return stored bills in the given order, without their documents."""
+
+        return [
+            self._bill_payload(row, include_documents=False)
+            for row in self._bills_by_number(list(bill_numbers))
+        ]
+
     def _bills_by_title_part(
         self, terms: list[str], clauses: list[str], parameters: list[Any]
     ) -> list[dict[str, Any]]:

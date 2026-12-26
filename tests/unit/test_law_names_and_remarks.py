@@ -152,6 +152,15 @@ def test_an_official_title_is_never_replaced(tmp_path: Path) -> None:
         ("소위원장", "시간 1분 추가할까요?", RemarkKind.PROCEDURAL),
         ("증인", "“선서, 본인은 양심에 따라 증언할 것을 맹세합니다.”", RemarkKind.PROCEDURAL),
         ("위원", "이상입니다. ………… 제437회-법제사법제5차(2026년7월29일) 35", RemarkKind.PROCEDURAL),
+        # A member who called a witness runs that part of an audit.
+        (
+            "위원",
+            "말씀 잘 들었습니다. 시간 멈춰 주시고요. 다음 번 참고인, 이윤지 참고인분 앞으로 나와 "
+            "주시기 바랍니다. 참고인께서 간단한 자기소개와 함께 비대면진료가 어떤 도움이 되는지 "
+            "말씀 부탁드립\n니다.",
+            RemarkKind.PROCEDURAL,
+        ),
+        ("위원", "잠시 멈춰 주시고요. 다음 참고인 나오셨으면 좋겠습니다.", RemarkKind.PROCEDURAL),
         ("위원장", "이의 없으십니까? 가결되었음을 선포합니다.", RemarkKind.VOTE),
         ("차관", "예, 그렇습니다.", RemarkKind.REPLY),
         ("증인", "의대 증원을 하고……", RemarkKind.FRAGMENT),
@@ -166,6 +175,9 @@ def test_an_official_title_is_never_replaced(tmp_path: Path) -> None:
         ("과장", "소유자 총수의 3분의 2로 돼 있습니다.", RemarkKind.SUBSTANTIVE),
         ("위원", "대책 마련해 가지고 보고해 주시기 바랍니다.", RemarkKind.SUBSTANTIVE),
         ("위원", "퇴장시키고 법안 이것 보류하십시오.", RemarkKind.SUBSTANTIVE),
+        ("위원", "증인이 나오지 않은 것은 국회를 무시한 처사입니다.", RemarkKind.SUBSTANTIVE),
+        ("위원", "증인이 나와서 사과해 주시기 바랍니다.", RemarkKind.SUBSTANTIVE),
+        ("위원", "공사를 당장 멈춰 주십시오.", RemarkKind.SUBSTANTIVE),
         ("위원", "의대 정원을 늘려야 한다고 생각합니다.", RemarkKind.SUBSTANTIVE),
     ),
 )

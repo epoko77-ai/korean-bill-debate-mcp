@@ -18,6 +18,7 @@ from kasm.live import create_live_services
 from kasm.research.runtime import (
     HostedResearchRuntime,
     create_hosted_research_runtime,
+    hosted_bill_summaries,
 )
 from kasm.research.task_dispatch import (
     INTERNAL_DISPATCH_PATH,
@@ -67,6 +68,7 @@ def create_asgi_app(*, research_task_engine: ResearchTaskEngine | None = None) -
             data_dir=data_dir,
             max_minutes_per_request=int(os.getenv("KBD_REMOTE_MAX_MINUTES_PER_REQUEST", "2")),
             source_timeout=float(os.getenv("KBD_REMOTE_SOURCE_TIMEOUT_SECONDS", "45")),
+            bill_summaries=hosted_bill_summaries(),
         )
         token_codec = RemoteTokenAuth(None, remote_secret)
         oauth = RemoteOAuth(token_codec)

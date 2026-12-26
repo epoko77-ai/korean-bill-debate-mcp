@@ -125,6 +125,10 @@ HEAD plus immutable pointer metadata to avoid downloading cached raw PDF bytes b
 hit. The warm path treats the private content-addressed, no-overwrite Blob store as an integrity
 boundary; the initial preservation still hashes the complete raw body.
 
+The official bill summaries are public text shared by all users. They are kept in the same private
+Blob store under `KBD_BILL_SUMMARY_PREFIX` (default `kbd/bill-summaries`), apart from the research
+artifacts. Deleting that prefix is safe; the summaries are read again when a question needs them.
+
 Do not set `KBD_RESEARCH_CORPUS_REVISION` merely to make the health field true. Set it only to a
 published, complete revision whose readiness marker and referenced objects have been verified. It
 is valid to leave it unset: the server then reports unproven broad scope as partial instead of

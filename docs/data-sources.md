@@ -2,7 +2,7 @@
 
 The server uses only National Assembly official systems:
 
-- `open.assembly.go.kr`: bill discovery, processing status, and meeting metadata APIs.
+- `open.assembly.go.kr`: bill discovery, processing status, bill summary, and meeting metadata APIs.
 - `record.assembly.go.kr`: official minutes PDFs linked by Open Assembly metadata.
 - `likms.assembly.go.kr`: official bill detail pages and committee expert review-report PDFs,
   discovered and downloaded only when a related bill is requested.
@@ -53,6 +53,13 @@ Exhaustive research reads all audits of at most two committees: those that handl
 of the selected bills. When no bill was selected and no committee is named, a short list of subjects
 in `kasm/audits.py` names the committee; a subject that is not listed needs the committee in the
 question.
+
+A bill title names the law that is amended, not the subject. When no title names the subject, the
+server reads the summary (제안이유 및 주요내용) of the other bills of the committee in charge through
+the official API, one request per bill with the user's key. A committee has up to about 3,000 bills
+in a term. Exhaustive research reads for at most 2 minutes, about 50 a second; `explore_issue` stops
+after 6 seconds. Only the text of the summaries is kept, one file per committee, so each is requested
+once. Without a committee, named in the question or known for the subject, no summaries are read.
 
 The server does not use the search pages of the minutes and bill-information sites and does not
 collect them in bulk, because both ask crawlers to stay away. It downloads the documents that official
