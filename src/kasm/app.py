@@ -560,7 +560,16 @@ class LocalServices:
         ranked_speeches = list(all_speeches)
         if self.hybrid is None:
             content_terms = set(query_terms(" ".join(spoken_terms)))
-            required = min(2, len(_concepts(content_terms, spoken_terms)))
+            # "전자담배 규제" is about one subject: "규제" ranks a remark, it is not required.
+            required = min(
+                2,
+                len(
+                    _concepts(
+                        (term for term in content_terms if not is_policy_action(term)),
+                        spoken_terms,
+                    )
+                ),
+            )
             focused = [
                 item
                 for item in ranked_speeches

@@ -251,6 +251,15 @@ def test_the_leading_word_is_enough_when_hardly_any_bill_has_both() -> None:
     assert bills_on_subject({**one, **both}, "키오스크 접근성 법안") == dict.fromkeys(both, 1)
 
 
+def test_the_bills_on_synthetic_nicotine_are_the_bills_on_electronic_cigarettes() -> None:
+    texts = {
+        "2200001": "담배의 정의에 합성니코틴을 포함하여 규제하려는 것임.",
+        "2200002": "담배소매인의 지정 기준을 정비하려는 것임.",
+    }
+
+    assert bills_on_subject(texts, "전자담배 규제 법안") == {"2200001": 1}
+
+
 @pytest.mark.parametrize(
     ("summary", "purpose"),
     (
@@ -713,7 +722,8 @@ def test_the_answer_says_what_became_of_the_merged_bill(tmp_path) -> None:
         {
             "date": "2025-11-20",
             "bill_no": "2214616",
-            "event": "보건복지위원회 의결: 의료법 일부개정법률안(대안) (2200001 반영)",
+            "event": "보건복지위원회 의결: 의료법 일부개정법률안(대안) "
+            "(합쳐진 법안 중 2200001 확인)",
         },
         {
             "date": "2025-12-02",

@@ -14,7 +14,7 @@ from .normalizer import normalize_name, normalize_organization, normalize_role, 
 # Increment whenever attribution-affecting parsing rules change.  Cache reuse
 # is keyed by this value; keeping v5 after the role-layout fixes caused hosted
 # requests to reuse stale speakers and miss otherwise recoverable turns.
-PARSER_VERSION = "korea-rules-v11"
+PARSER_VERSION = "korea-rules-v12"
 
 # Real transcripts most commonly use ○ or ◯, with optional spaces and a colon.
 _BULLET_MARKER = re.compile(

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
-TERMINOLOGY_VERSION: Final = "2026.12.3"
+TERMINOLOGY_VERSION: Final = "2026.12.4"
 MAX_TERMINOLOGY_INPUT_CHARS: Final = 1_000
 MAX_TERMINOLOGY_EXPANSIONS: Final = 64
 
@@ -876,6 +876,13 @@ _CONCEPTS: Final = (
         "개인형 이동장치",
         TermCategory.ISSUE,
         ("전동킥보드",),
+    ),
+    # Members debate how to regulate what the liquid is made of, and rarely name the device.
+    TerminologyConcept(
+        "electronic_cigarette",
+        "전자담배",
+        TermCategory.ISSUE,
+        ("합성니코틴",),
     ),
 )
 
