@@ -4095,6 +4095,7 @@ def _merged_bill_decisions(
 
     title = re.sub(r"\([^()]*위원장\)$", "", str(status.get("BILL_NM") or "")).strip()
     committee = str(status.get("COMMITTEE_NM") or "소관 위원회")
+    # Only the bills this question found: the committee may have merged others with them.
     replaced = merged[0] + (f" 등 {len(merged)}건" if len(merged) > 1 else "")
     votes = [
         f"{word} {count}"
@@ -4105,7 +4106,7 @@ def _merged_bill_decisions(
     steps = (
         (
             status.get("COMMITTEE_PROC_DT"),
-            f"{committee} 의결: {title} ({replaced} 반영)",
+            f"{committee} 의결: {title} (합쳐진 법안 중 {replaced} 확인)",
         ),
         (
             status.get("RGS_PROC_DT") if result else None,

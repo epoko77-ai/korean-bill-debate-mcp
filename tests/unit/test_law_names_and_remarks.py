@@ -322,3 +322,21 @@ def test_the_full_title_counts_as_the_everyday_name(tmp_path: Path) -> None:
     speeches = services.explore_issue("공정거래법 과징금 쟁점", 5)["speeches"]
 
     assert [item["speech_id"] for item in speeches] == ["s0"]
+
+
+def test_a_remark_need_not_repeat_what_the_question_wants_done(tmp_path: Path) -> None:
+    title = "담배사업법 일부개정법률안"
+    services = _library(
+        tmp_path,
+        [
+            ("수석전문위원", title, "전자담배에 대한 규제 방안을 마련할 필요가 있습니다."),
+            ("위원", title, "합성니코틴 가게에서는 기존 담배를 못 팝니까?"),
+            ("위원", title, "규제를 완화해야 한다는 의견도 많이 있습니다."),
+        ],
+        committee="기획재정위원회",
+    )
+
+    speeches = services.explore_issue("전자담배 규제 법안 논의 정리해줘", 10)["speeches"]
+
+    # Both are about the subject. "규제" alone is not.
+    assert {item["speech_id"] for item in speeches} == {"s0", "s1"}

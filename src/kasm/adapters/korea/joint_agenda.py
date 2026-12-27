@@ -33,6 +33,7 @@ _CHAIR_OPENS: Final = re.compile(
     r"|마무리|순서"
 )
 _EXPERT_OPENS: Final = re.compile(r"(?:보고|설명|말씀)(?:을|를)?드리")
+_PAGE: Final = r"(?:\d+(?:페이지|쪽)(?:입니다)?[,.]?)?"
 _CLOSES: Final = re.compile(
     r"가결|부결|의결하고자|의결하(?:도록|겠)|채택하|이의(?:가)?없|보류|계속(?:하여)?심사하(?:기로|도록)"
     r"|대안으로|종결|부의하지"
@@ -78,9 +79,10 @@ class JointAgenda:
         for raw in _SENTENCE_END.split(text):
             sentence = re.sub(r"\s+", "", raw)
             closes = bool(chair and _CLOSES.search(sentence))
-            if not closes and not opens.search(sentence):
-                continue
-            items = self._announced(sentence)
+            if closes or opens.search(sentence):
+                items = self._announced(sentence)
+            else:
+                items = None if chair else self._paper_on(sentence)
             if items is None:
                 continue
             announced.append(items)
@@ -119,6 +121,21 @@ class JointAgenda:
                 named.add(law)
                 rest = rest.replace(law, "|")
         return tuple(item for item in self._titles.items() if _law(item[1]) in named) or None
+
+    def _paper_on(self, sentence: str) -> _Items | None:
+        """Return the items of the law whose working paper an expert opens.
+
+        The chair may only have said "다음으로 갑시다". Then the expert names the next law in a
+        sentence of its own: "담배사업법 보고자료입니다." or "65페이지, 수도법 개정법률안입니다."
+        A law named inside a longer sentence is mostly a comparison with another item.
+        """
+
+        paper = rf"(?:(?:보고|심사)자료|{_REVISION})입니다[.]?"
+        under_discussion = {_law(title) for _, title in self._current}
+        for law in {_law(title) for title in self._titles.values()} - under_discussion:
+            if re.fullmatch(_PAGE + re.escape(law) + paper, sentence):
+                return tuple(item for item in self._titles.items() if _law(item[1]) == law)
+        return None
 
     def _introduced(self, text: str) -> _Items:
         """Return the items of the one law whose bill a member names before any is called.

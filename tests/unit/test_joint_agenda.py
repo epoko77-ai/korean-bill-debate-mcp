@@ -146,3 +146,41 @@ def test_a_member_who_introduces_one_bill_is_heard_on_that_bill() -> None:
     assert labels[0] == "의사일정 제11항~제12항 의료기기법 일부개정법률안 2건"
     # Naming a law, or two bills, does not say which item a remark belongs to.
     assert labels[1] == labels[2] == "복수 의사일정 제10항~제13항 일괄 심사"
+
+
+@pytest.mark.parametrize(
+    "opening",
+    (
+        "다음으로 심사자료 4권입니다. 의료기기법 보고자료입니다. 1페이지 보고드리겠습니다.",
+        "다음입니다. 65페이지, 의료기기법 일부개정법률안입니다. 70페이지를 참고해 주십시오.",
+    ),
+)
+def test_an_expert_opens_the_next_paper_when_the_chair_names_no_item(opening: str) -> None:
+    labels = agendas(
+        CHAIR + "의사일정 제10항 약사법 일부개정법률안을 심사하겠습니다.\n"
+        + CHAIR + "다음으로 갑시다. 갈 길이 멉니다.\n"
+        f"◯수석전문위원 이지민  {opening}\n"
+        "◯서영석    위원 시행일을 늦춰야 합니다.\n"
+    )
+
+    assert labels[1] is not None and labels[1].startswith("10. 약사법")
+    assert labels[2] == labels[3] == "의사일정 제11항~제12항 의료기기법 일부개정법률안 2건"
+
+
+@pytest.mark.parametrize(
+    "aside",
+    (
+        # A comparison with another item, and one of the bills already under discussion.
+        "앞서 논의하신 아동복지법 개정안과 같은 취지의 개정법률안입니다.",
+        "서영석 의원님 의료기기법 개정안입니다.",
+        "의료기기법 일부개정법률안입니다.",
+    ),
+)
+def test_a_bill_an_expert_mentions_does_not_change_the_item(aside: str) -> None:
+    labels = agendas(
+        CHAIR + "의사일정 제11항을 심사하겠습니다. 보고해 주시기 바랍니다.\n"
+        f"◯수석전문위원 이지민  {aside}\n"
+        "◯김윤    위원 이 법은 이해충돌을 막자는 것입니다.\n"
+    )
+
+    assert labels[-1] is not None and labels[-1].startswith("11. 의료기기법")

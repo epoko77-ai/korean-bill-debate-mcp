@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- When a chair only says "다음으로 갑시다" and the expert opens the next working paper ("담배사업법
+  보고자료입니다."), the debate that follows is on that law. It used to stay under the bill before it,
+  so a question about e-cigarettes found 1 remark of the subcommittee that decided on them. 전자담배
+  and 합성니코틴 now also name one subject.
+- A question like "전자담배 규제" no longer drops the remarks on 전자담배 that do not say "규제". What a
+  question wants done ranks the remarks; only its subject is required.
+- The decision on a merged version (대안) says how many of the merged bills the question found, not
+  that it merged only those.
+
 ### Added
 
 - `explore_issue` also looks for bills by their summary when only one or two titles name the subject,
